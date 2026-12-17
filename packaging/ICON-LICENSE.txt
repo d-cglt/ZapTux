@@ -1,5 +1,6 @@
 ZapTux icon (zaptux.svg)
 
-User-supplied tv-retro-bordeaux.svg. Its embedded metadata references SVG Repo
-and SVG Repo Mixer Tools. The original author, source page and license have not
-been verified. Confirm the applicable terms and attribution before distribution.
+The user reports that this logo was adapted from an SVG Repo icon. The supplied
+file's metadata references SVG Repo and SVG Repo Mixer Tools. The original author,
+source page and license have not been verified. Confirm the applicable terms and
+attribution before distribution.

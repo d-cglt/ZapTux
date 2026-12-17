@@ -52,7 +52,7 @@ The MVP remains experimental. The current local build is `build/ZapTux-0.0.1-bet
 - [ ] Complete the README with verified installation, controls, configuration, source formats and limitations.
 - [ ] Prepare the local 0.0.1 beta AppImage without publishing. The current logo build passed its host extract-and-run package check; broader compatibility is not established.
 - [ ] Review remaining acceptance criteria and document any blockers.
-- [ ] Before distribution, complete dependency, source and license review, including the new logo's provenance and terms. See [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+- [ ] Before distribution, complete dependency, source and license review. The user reports that the static video was generated and the logo was adapted from SVG Repo; verify the icon's source and terms. See [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 - [ ] Before sharing on GitHub, review the initial staged files and run a dedicated secret scanner; a limited local pattern scan found no matches in 109 text files.
 
 ## Deferred
