@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONHOME="$HERE/usr"
+export PYTHONPATH="$HERE/usr/share/zaptux:$HERE/usr/lib/python-site"
+export PYTHONNOUSERSITE=1
+export PATH="$HERE/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ZAPTUX_LIBMPV="$HERE/usr/lib/libmpv.so.2"
+export QT_PLUGIN_PATH="$HERE/usr/qt-plugins"
+unset QT_QPA_PLATFORM_PLUGIN_PATH
+if [ "${1:-}" = "--package-check" ]; then
+    exec "$HERE/usr/bin/python3" "$HERE/usr/share/zaptux-package-check.py"
+fi
+exec "$HERE/usr/bin/python3" "$HERE/usr/share/zaptux/app/main.py" "$@"

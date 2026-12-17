@@ -1,0 +1,994 @@
+import functools
+import hashlib
+import http.server
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtWidgets import QApplication
+from video import Player, VideoWidget
+
+
+class RealMpvTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.video = str(Path(cls.tmp.name) / 'moving.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=160x90:rate=15:duration=12', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:duration=12', '-c:v', 'ffv1', '-c:a', 'pcm_s16le',
+                        '-y', cls.video], check=True, timeout=30)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.widget = VideoWidget(audio='null', frame_size=(320, 180))
+        self.frames = []
+        self.widget.frame_changed.connect(lambda image: self.frames.append(hashlib.sha256(bytes(image.constBits())).digest()))
+
+    def tearDown(self):
+        self.widget.shutdown()
+        self.wait(lambda: self.widget._shutdown_emitted, 5)
+
+    def wait(self, predicate, timeout=8):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(.01)
+        self.fail(f'timed out: {self.widget.status}, phase={self.widget.phase}')
+
+    def ready(self):
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        current = self.widget.current
+        assert current is not None
+        return current
+
+
+    def test_real_default_resolution_and_detail(self):
+        video = str(Path(self.tmp.name) / 'detail.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        "nullsrc=size=1280x720:rate=5:duration=3,geq=lum='if(mod(X,4),235,16)':cb=128:cr=128",
+                        '-c:v', 'ffv1', '-y', video], check=True, timeout=30)
+        widget = VideoWidget(audio='null')
+        try:
+            self.assertEqual(widget.frame_size, (1280, 720))
+            widget.load_file(video)
+            self.wait(lambda: widget.status[0] == 'loaded')
+            assert widget.current is not None and widget.current.image is not None
+            image = widget.current.image
+            self.assertEqual((image.width(), image.height()), (1280, 720))
+            # Details spaced closer than a 320-pixel render could retain.
+            row = [image.pixelColor(x, 360).red() for x in range(500, 516)]
+            self.assertGreater(max(row) - min(row), 100)
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_real_4k_resolution_and_detail(self):
+        video = str(Path(self.tmp.name) / 'detail-4k.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        "nullsrc=size=3840x2160:rate=1:duration=5,geq=lum='if(mod(X,4),235,16)':cb=128:cr=128",
+                        '-c:v', 'ffv1', '-threads', '1', '-y', video], check=True, timeout=60)
+        widget = VideoWidget(audio='null')
+        try:
+            widget.load_file(video, timeout=20, frame_size=(3840, 2160))
+            self.wait(lambda: widget.status[0] == 'loaded', timeout=20)
+            assert widget.current is not None and widget.current.image is not None
+            image = widget.current.image
+            self.assertEqual((image.width(), image.height()), (3840, 2160))
+            # Four-pixel stripes cannot survive a 720p or 1080p intermediate surface.
+            row = [image.pixelColor(x, 1080).red() for x in range(1500, 1516)]
+            self.assertGreater(max(row) - min(row), 100)
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_real_handoff_between_different_frame_sizes(self):
+        old = self.ready()
+        assert old.image is not None
+        self.assertEqual((old.image.width(), old.image.height()), (320, 180))
+        self.widget.load_file(self.video, frame_size=(640, 360))
+        self.wait(lambda: self.widget.pending is not None)
+        incoming = self.widget.pending
+        assert incoming is not None
+        self.assertIs(self.widget.current, old)
+        self.assertEqual((old.width, old.height), (320, 180))
+        self.assertEqual((incoming.width, incoming.height), (640, 360))
+        self.wait(lambda: self.widget.current is incoming and self.widget.status[0] == 'loaded')
+        assert incoming.image is not None
+        self.assertEqual((incoming.image.width(), incoming.image.height()), (640, 360))
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.current is not incoming and self.widget.status[0] == 'loaded')
+        assert self.widget.current is not None and self.widget.current.image is not None
+        self.assertEqual((self.widget.current.image.width(), self.widget.current.image.height()), (320, 180))
+
+    def test_non_widescreen_source_is_letterboxed_without_stretching(self):
+        video = str(Path(self.tmp.name) / 'four-three.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        'color=c=red:size=160x120:rate=5:duration=3', '-c:v', 'ffv1',
+                        '-y', video], check=True, timeout=30)
+        self.widget.load_file(video)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        assert self.widget.current is not None and self.widget.current.image is not None
+        image = self.widget.current.image
+        self.assertEqual((image.width(), image.height()), (320, 180))
+        self.assertGreater(image.pixelColor(160, 90).red(), 200)
+        self.assertLess(image.pixelColor(10, 90).red(), 20)
+        self.assertLess(image.pixelColor(310, 90).red(), 20)
+
+    def test_frame_notifications_are_coalesced_per_tick(self):
+        player = MagicMock()
+        player.loaded = True
+        player.retiring = False
+        player.process.poll.return_value = None
+        player.events.return_value = iter([{'kind': 'frame'}] * 40)
+        player.frame.return_value = None
+        self.widget.current = player
+        try:
+            self.widget._tick()
+            player.frame.assert_called_once()
+        finally:
+            self.widget.current = None
+
+    def test_real_start_offset_seeks_into_local_video(self):
+        video = str(Path(self.tmp.name) / 'seek.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        'color=red:size=160x90:rate=10:duration=3', '-f', 'lavfi', '-i',
+                        'color=blue:size=160x90:rate=10:duration=3', '-filter_complex',
+                        '[0:v][1:v]concat=n=2:v=1:a=0', '-c:v', 'ffv1', '-y', video],
+                       check=True, timeout=30)
+        self.widget.load_file(video, start_offset=4)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        assert self.widget.current is not None and self.widget.current.image is not None
+        image = self.widget.current.image
+        color = image.pixelColor(160, 90)
+        self.assertGreater(color.blue(), 200)
+        self.assertLess(color.red(), 40)
+
+    def test_start_offset_reaches_worker_and_invalid_values_are_rejected(self):
+        for offset in (-1, float('nan'), float('inf'), True, '1'):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                self.widget.load_file(self.video, start_offset=offset)
+        self.widget.load_file(self.video, start_offset=4.5)
+        with patch('video.Player') as player:
+            player.return_value.process.poll.return_value = None
+            player.return_value.events.return_value = iter(())
+            player.return_value.loaded = False
+            self.widget._tick()
+            player.assert_called_once_with(self.video, 'null', (320, 180), start_offset=4.5, loop=False, volume=100)
+            self.widget.pending = None
+            self.widget.cancel_pending()
+
+    def test_loop_reaches_player_and_startup_packet(self):
+        self.widget.load_file(self.video, loop=True)
+        with patch('video.Player') as player:
+            player.return_value.process.poll.return_value = None
+            player.return_value.events.return_value = iter(())
+            player.return_value.loaded = False
+            self.widget._tick()
+            player.assert_called_once_with(self.video, 'null', (320, 180), start_offset=0, loop=True, volume=100)
+            self.widget.pending = None
+            self.widget.cancel_pending()
+        for value in (True, False):
+            packets = []
+            def launch(args, *, packets=packets, **kwargs):
+                with socket.socket(fileno=os.dup(int(args[2]))) as child:
+                    packets.append(json.loads(child.recv(32768)))
+                return MagicMock()
+            with patch('video.subprocess.Popen', side_effect=launch):
+                player = Player(self.video, 'null', (320, 180), loop=value)
+                player.resources.close()
+            self.assertIs(packets[0]['loop'], value)
+        with self.assertRaises(TypeError):
+            self.widget.load_file(self.video, loop='yes')  # type: ignore[arg-type]
+
+    def test_youtube_max_height_queue_validation_and_packet(self):
+        for value in (True, False, -1, 361, 720.0, '720', None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.widget.load_file(self.video, youtube_max_height=value)
+            with self.subTest(player_value=value), self.assertRaises(ValueError):
+                Player(self.video, 'null', youtube_max_height=value)
+
+        for value in (0, 144, 240, 360, 480, 720, 1080, 1440, 2160):
+            with self.subTest(value=value):
+                self.widget.load_file(self.video, youtube_max_height=value)
+                with patch('video.Player') as player:
+                    player.return_value.process.poll.return_value = None
+                    player.return_value.events.return_value = iter(())
+                    player.return_value.loaded = False
+                    self.widget._tick()
+                    options = {'start_offset': 0, 'loop': False, 'volume': 100}
+                    if value:
+                        options['youtube_max_height'] = value
+                    player.assert_called_once_with(self.video, 'null', (320, 180), **options)
+                    self.widget.pending = None
+                    self.widget.cancel_pending()
+                packets = []
+                def launch(args, *, packets=packets, **kwargs):
+                    with socket.socket(fileno=os.dup(int(args[2]))) as child:
+                        packets.append(json.loads(child.recv(32768)))
+                    return MagicMock()
+                with patch('video.subprocess.Popen', side_effect=launch):
+                    player = Player(self.video, 'null', (320, 180), youtube_max_height=value)
+                    player.resources.close()
+                self.assertEqual(packets[0].get('youtube_max_height', 0), value)
+
+        self.widget.load_file(self.video, youtube_max_height=720)
+        self.widget.load_file(self.video)
+        assert self.widget.waiting is not None
+        self.assertEqual(self.widget.waiting[-1], 0)
+
+    def test_real_loop_keeps_same_worker_playing_past_end(self):
+        video = str(Path(self.tmp.name) / 'short.mkv')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=160x90:rate=10:duration=1', '-c:v', 'ffv1',
+                        '-y', video], check=True, timeout=30)
+        self.widget.load_file(video, loop=True)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        current = self.widget.current
+        assert current is not None
+        self.frames.clear()
+        end = time.monotonic() + 2.5
+        self.wait(lambda: time.monotonic() >= end, timeout=4)
+        self.assertIs(self.widget.current, current)
+        self.assertEqual(self.widget.status[0], 'loaded')
+        self.assertIsNone(current.process.poll())
+        self.assertGreater(len(self.frames), 15)
+        self.assertGreater(len(set(self.frames)), 2)
+        self.widget.load_file(video)
+        self.wait(lambda: self.widget.current is not current and self.widget.status[0] == 'loaded')
+        self.wait(lambda: self.widget.status[0] == 'error', timeout=4)
+
+    def test_frame_size_validation(self):
+        for size in ((0, 180), (True, 180), (1.5, 180), (3841, 1), (1, 3841),
+                     (3840, 2161), (2161, 3840), (1,), 'bad'):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                VideoWidget(frame_size=size)
+
+    def test_per_load_frame_size_validation_and_queue_snapshot(self):
+        self.widget.load_file(self.video, frame_size=(640, 360))
+        waiting = self.widget.waiting
+        generation = self.widget.generation
+        for size in ((0, 1), (True, 1), (3841, 1), (3840, 2161), (1,), 'bad'):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                self.widget.load_file(self.video, frame_size=size)
+            self.assertEqual(self.widget.waiting, waiting)
+            self.assertEqual(self.widget.generation, generation)
+
+        size = [800, 450]
+        self.widget.load_file(self.video, frame_size=size)
+        size[:] = [1, 1]
+        self.widget.frame_size = (480, 270)
+        blocker = MagicMock()
+        blocker.reap.return_value = False
+        self.widget.retired = [blocker, blocker, blocker]
+        try:
+            with patch('video.Player') as player:
+                self.widget._tick()
+                player.assert_not_called()
+                self.widget.retired = []
+                player.return_value.process.poll.return_value = None
+                player.return_value.events.return_value = iter(())
+                player.return_value.loaded = False
+                self.widget._tick()
+                player.assert_called_once_with(self.video, 'null', (800, 450),
+                                               start_offset=0, loop=False, volume=100)
+                self.widget.pending = None
+                self.widget.cancel_pending()
+        finally:
+            self.widget.retired = []
+
+        self.widget.load_file(self.video, frame_size=None)
+        self.widget.frame_size = (320, 180)
+        with patch('video.Player') as player:
+            player.return_value.process.poll.return_value = None
+            player.return_value.events.return_value = iter(())
+            player.return_value.loaded = False
+            self.widget._tick()
+            player.assert_called_once_with(self.video, 'null', (480, 270),
+                                           start_offset=0, loop=False, volume=100)
+            self.widget.pending = None
+            self.widget.cancel_pending()
+
+    def test_volume_api_and_real_worker_handoff(self):
+        self.assertEqual(self.widget.volume, 100)
+        for value in (True, 1.5, '20', None):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                self.widget.set_volume(value)
+        for value in (-1, 101):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.widget.set_volume(value)
+        self.widget.set_volume(27)
+        old = self.ready()
+        assert old.volume is not None
+        self.assertEqual(float(old.volume), 27)
+        self.widget.set_volume(0)
+        self.wait(lambda: old.volume is not None and float(old.volume) == 0)
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.pending is not None)
+        pending = self.widget.pending
+        assert pending is not None
+        self.widget.set_volume(63)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        self.assertIs(self.widget.current, pending)
+        self.wait(lambda: pending.volume is not None and float(pending.volume) == 63)
+        self.widget.set_volume(100)
+        self.wait(lambda: pending.volume is not None and float(pending.volume) == 100)
+
+    def test_volume_retry_on_full_socket_coalesces_latest(self):
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(parent.close)
+        self.addCleanup(child.close)
+        parent.setblocking(False)
+        child.setblocking(False)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        player = Player.__new__(Player)
+        player.socket = parent
+        player.volume_sent = 100
+        player.volume_inflight = False
+        while True:
+            try:
+                parent.send(b'full')
+            except BlockingIOError:
+                break
+        self.widget.set_volume(5)
+        self.widget._flush_volume(player)
+        self.assertEqual(player.volume_sent, 100)
+        self.widget.set_volume(42)
+        while True:
+            try:
+                child.recv(4096)
+            except BlockingIOError:
+                break
+        self.widget._flush_volume(player)
+        self.assertEqual(json.loads(child.recv(4096)), {'kind': 'volume', 'value': 42})
+        self.assertTrue(player.volume_inflight)
+        self.widget.set_volume(99)
+        self.widget._flush_volume(player)
+        with self.assertRaises(BlockingIOError):
+            child.recv(4096)
+        player.volume_inflight = False
+        self.widget._flush_volume(player)
+        self.assertEqual(json.loads(child.recv(4096)), {'kind': 'volume', 'value': 99})
+
+    def test_handoff_waits_for_backpressured_volume_before_unmute(self):
+        pending = MagicMock()
+        pending.loaded = True
+        pending.has_frame = True
+        pending.retiring = False
+        pending.volume_sent = 100
+        pending.volume_inflight = False
+        pending.process.poll.return_value = None
+        pending.events.side_effect = lambda: iter(())
+        pending.send.side_effect = [BlockingIOError(), None, None]
+        self.widget.pending = pending
+        self.widget.phase = 'ready_unmute'
+        self.widget.deadline = time.monotonic() + 5
+        self.widget.set_volume(23)
+        try:
+            self.widget._tick()
+            self.assertEqual(self.widget.phase, 'ready_unmute')
+            pending.send.assert_called_once_with('volume', value=23)
+            self.widget.set_volume(37)
+            self.widget._tick()
+            self.assertEqual(pending.send.call_args_list[1].kwargs, {'value': 37})
+            self.assertEqual(pending.send.call_args_list[2].kwargs,
+                                         {'value': False, 'request': self.widget.handoff_mute_request})
+            self.assertEqual(self.widget.phase, 'unmuting')
+        finally:
+            self.widget.pending = None
+            self.widget.phase = None
+
+    def test_cancel_defers_restoration_until_latest_volume_is_queued(self):
+        old = MagicMock()
+        old.retiring = False
+        old.volume_sent = 100
+        old.volume_inflight = False
+        old.process.poll.return_value = None
+        old.events.side_effect = lambda: iter(())
+        old.send.side_effect = [BlockingIOError(), None, None]
+        self.widget.current = old
+        self.widget.phase = 'muting'
+        self.widget.deadline = time.monotonic() + 5
+        self.widget.set_volume(11)
+        try:
+            self.widget.cancel_pending()
+            self.assertIs(self.widget.restore_player, old)
+            self.widget._tick()
+            old.send.assert_called_once_with('volume', value=11)
+            self.widget.set_volume(12)
+            self.widget._tick()
+            self.assertEqual(old.send.call_args_list[1].kwargs, {'value': 12})
+            self.assertEqual(old.send.call_args_list[2].kwargs,
+                                         {'value': False, 'request': self.widget.mute_request_id})
+            self.assertIsNone(self.widget.restore_player)
+        finally:
+            self.widget.current = None
+            self.widget.restore_player = None
+
+    def test_stale_mute_ack_does_not_complete_successive_handoff(self):
+        for outcome in ('cancel', 'failure'):
+            with self.subTest(outcome=outcome):
+                old, first, second = MagicMock(), MagicMock(), MagicMock()
+                for player in (old, first, second):
+                    player.retiring = False
+                    player.loaded = player.has_frame = True
+                    player.volume_sent = 100
+                    player.volume_inflight = False
+                    player.process.poll.return_value = None
+                    player.events.side_effect = lambda: iter(())
+                self.widget.current, self.widget.pending = old, first
+                self.widget.phase = 'loading'
+                self.widget.deadline = time.monotonic() + 5
+                try:
+                    self.widget._tick()
+                    first_request = old.send.call_args.kwargs['request']
+                    self.assertEqual(self.widget.phase, 'muting')
+                    if outcome == 'cancel':
+                        self.widget.cancel_pending()
+                    else:
+                        self.widget.preserve_current_on_failure = True
+                        self.widget._fail('error', 'incoming failed')
+                    restore_request = old.send.call_args.kwargs['request']
+                    self.assertNotEqual(first_request, restore_request)
+                    self.widget.pending = second
+                    self.widget.phase = 'loading'
+                    self.widget._tick()
+                    second_request = old.send.call_args.kwargs['request']
+                    self.assertNotEqual(first_request, second_request)
+                    self.assertNotEqual(restore_request, second_request)
+                    old.events.side_effect = lambda first_request=first_request, restore_request=restore_request: iter([
+                                                           {'kind': 'mute_ack', 'mute': 'yes',
+                                                            'request': first_request},
+                                                           {'kind': 'mute_ack', 'mute': 'no',
+                                                            'request': restore_request}])
+                    self.widget._tick()
+                    self.assertEqual(self.widget.phase, 'muting')
+                    second.send.assert_not_called()
+                    old.events.side_effect = lambda second_request=second_request: iter([
+                        {'kind': 'mute_ack', 'mute': 'yes', 'request': second_request}])
+                    self.widget._tick()
+                    self.assertEqual(self.widget.phase, 'unmuting')
+                    second.send.assert_called_once()
+                finally:
+                    self.widget.current = self.widget.pending = None
+                    self.widget.phase = None
+                    self.widget.retired = []
+
+    def test_real_worker_survives_rapid_volume_updates(self):
+        player = self.ready()
+        for value in range(5000):
+            self.widget.set_volume(value % 101)
+        target = 4999 % 101
+        self.wait(lambda: player.volume is not None and float(player.volume) == target)
+        self.assertIs(self.widget.current, player)
+        self.assertIsNone(player.process.poll())
+        self.assertEqual(self.widget.status[0], 'loaded')
+
+    def test_volume_change_during_unmute_and_cancel_restores_old(self):
+        old = self.ready()
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.phase == 'unmuting')
+        self.widget.set_volume(14)
+        self.widget.cancel_pending()
+        self.wait(lambda: self.widget.restore_after is None and old.mute == 'no')
+        self.wait(lambda: old.volume is not None and float(old.volume) == 14)
+        self.assertIs(self.widget.current, old)
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.status[0] == 'loaded')
+        current = self.widget.current
+        assert current is not None and current.volume is not None
+        self.assertEqual(float(current.volume), 14)
+
+    def test_delayed_incoming_keeps_old_moving_and_switches(self):
+        old = self.ready()
+        self.assertEqual(old.mute, 'no')
+        self.assertIsNotNone(old.audio_codec)
+        fifo = str(Path(self.tmp.name) / 'stream')
+        os.mkfifo(fifo)
+        try:
+            self.frames.clear()
+            self.widget.load_file(fifo, timeout=5)
+            self.wait(lambda: self.widget.pending is not None)
+            self.wait(lambda: len(set(self.frames)) >= 5, 3)
+            self.assertIs(self.widget.current, old)
+            self.widget.load_file(self.video)
+            self.wait(lambda: self.widget.status[0] == 'loaded')
+            self.assertIsNot(self.widget.current, old)
+            self.assertEqual(old.mute, 'yes')
+            assert self.widget.current is not None
+            self.assertEqual(self.widget.current.mute, 'no')
+            self.wait(lambda: old.process.poll() is not None)
+        finally:
+            os.unlink(fifo)
+
+    def test_cancel_during_unmute_kills_incoming_before_restoring_old(self):
+        old = self.ready()
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.phase == 'unmuting')
+        pending = self.widget.pending
+        assert pending is not None
+        self.assertEqual(old.mute, 'yes')
+        self.assertTrue(self.widget.cancel_pending())
+        self.assertIsNotNone(self.widget.restore_after)
+        self.wait(lambda: self.widget.restore_after is None)
+        self.assertIsNotNone(pending.process.poll())
+        self.wait(lambda: old.mute == 'no')
+        self.assertIs(self.widget.current, old)
+
+    def test_stop_during_unmute_never_restores_old_and_reaps_both(self):
+        old = self.ready()
+        self.widget.load_file(self.video)
+        self.wait(lambda: self.widget.phase == 'unmuting')
+        pending = self.widget.pending
+        assert pending is not None
+        self.widget.stop()
+        self.assertIsNone(self.widget.current)
+        self.assertIsNone(self.widget.pending)
+        self.assertIsNone(self.widget.restore_after)
+        self.wait(lambda: old.process.poll() is not None and pending.process.poll() is not None)
+        self.wait(lambda: not self.widget.retired)
+        self.assertIsNone(self.widget.current)
+
+    def test_rapid_supersession_respects_process_cap(self):
+        old = self.ready()
+        fifo = str(Path(self.tmp.name) / 'churn')
+        os.mkfifo(fifo)
+        workers = []
+        try:
+            for _ in range(5):
+                self.widget.load_file(fifo)
+                self.wait(lambda: self.widget.pending is not None)
+                pending = self.widget.pending
+                assert pending is not None
+                workers.append(pending)
+                self.assertLessEqual(len(self.widget.retired) + 2, self.widget.max_processes)
+            self.widget.load_file(self.video)
+            self.wait(lambda: self.widget.status[0] == 'loaded')
+            self.assertIsNot(self.widget.current, old)
+            self.wait(lambda: all(p.process.poll() is not None for p in workers))
+        finally:
+            os.unlink(fifo)
+
+    def test_youtube_url_is_sent_only_in_startup_packet(self):
+        url = 'https://www.youtube.com/watch?v=example&token=private'
+        captured = {}
+
+        def start(args, **kwargs):
+            captured['args'] = args
+            with socket.fromfd(kwargs['pass_fds'][0], socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                captured['packet'] = json.loads(peer.recv(32768))
+            return object()
+
+        with patch('video.subprocess.Popen', side_effect=start):
+            player = Player(url, 'null')
+            player.resources.close()
+        self.assertNotIn(url, captured['args'])
+        self.assertEqual(captured['packet']['source'], url)
+        self.assertEqual(captured['packet']['audio'], 'null')
+        self.assertEqual(captured['packet']['frame_size'], [1280, 720])
+
+    def test_mock_extractor_and_private_worker_arguments(self):
+        fake_bin = Path(self.tmp.name) / 'fake-bin'
+        fake_bin.mkdir(exist_ok=True)
+        log = Path(self.tmp.name) / 'extractor-args.json'
+        script = fake_bin / 'yt-dlp'
+        script.write_text(
+            f'#!{sys.executable}\n'
+            'import json, os, sys\n'
+            'if "--version" in sys.argv:\n'
+            '    print("2025.01.01")\n'
+            'else:\n'
+            '    open(os.environ["FAKE_YTDL_LOG"], "w").write(json.dumps(sys.argv[1:]))\n'
+            '    print(json.dumps({"id":"local", "title":"local", "extractor":"generic", '
+            '"url":os.environ["FAKE_YTDL_VIDEO"], "protocol":"http", "ext":"mkv"}))\n'
+        )
+        script.chmod(0o755)
+        # Loopback prevents fallback to a real external service if the hook fails.
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=self.tmp.name)
+        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
+            url = f'http://127.0.0.1:{server.server_port}/watch?v=local&token=secret-value'
+            video_url = f'http://127.0.0.1:{server.server_port}/moving.mkv'
+            try:
+                with patch.dict(os.environ, {'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'],
+                                             'FAKE_YTDL_LOG': str(log), 'FAKE_YTDL_VIDEO': video_url}):
+                    self.widget.load_file(url, timeout=8, youtube_max_height=360)
+                    self.wait(lambda: self.widget.pending is not None)
+                    pending = self.widget.pending
+                    assert pending is not None
+                    args = Path(f'/proc/{pending.process.pid}/cmdline').read_bytes()
+                    self.assertNotIn(b'secret-value', args)
+                    self.assertNotIn(url.encode(), args)
+                    self.wait(lambda: self.widget.status[0] in ('loaded', 'error'), 8)
+                    self.assertTrue(log.exists(), self.widget.status)
+                    self.assertEqual(self.widget.status[0], 'loaded', self.widget.status)
+                    extractor_args = json.loads(log.read_text())
+                    self.assertIn(url, extractor_args)
+                    self.assertIn('--format-sort', extractor_args)
+                    self.assertEqual(extractor_args[extractor_args.index('--format-sort') + 1], 'height~360')
+                    self.assertIn('--format-sort-force', extractor_args)
+                    self.assertIn('--format', extractor_args)
+                    self.assertEqual(extractor_args[extractor_args.index('--format') + 1],
+                                     'bestvideo*+bestaudio/best/bestvideo*')
+            finally:
+                server.shutdown()
+                server_thread.join()
+
+    def test_real_ytdl_hook_classification_does_not_log_extractor_text(self):
+        fake_bin = Path(self.tmp.name) / 'failing-extractor-bin'
+        fake_bin.mkdir(exist_ok=True)
+        script = fake_bin / 'yt-dlp'
+        script.write_text(
+            f'#!{sys.executable}\n'
+            'import sys\n'
+            'print("ERROR: [generic] Requested format is not available https://user:password@example.invalid/?token=secret", file=sys.stderr)\n'
+            'sys.exit(1)\n'
+        )
+        script.chmod(0o755)
+        with (patch.dict(os.environ, {'PATH': str(fake_bin) + os.pathsep + os.environ['PATH']}),
+              self.assertLogs('zaptux.audio', level='WARNING') as captured):
+            self.widget.load_file('ytdl://https://example.invalid/?token=secret')
+            self.wait(lambda: self.widget.status[0] in ('error', 'timeout'), 8)
+        records = [r for r in captured.records if getattr(r, 'extractor_class', None)]
+        self.assertEqual([r.__dict__['extractor_class'] for r in records], ['format_unavailable'], captured.output)
+        self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
+        self.assertNotIn('password', repr([r.__dict__ for r in captured.records]))
+        self.assertEqual(self.widget.extractor_hint, 'format_unavailable')
+
+    def test_extractor_hint_is_validated_scoped_and_retained_until_reset(self):
+        self.assertIsNone(self.widget.extractor_hint)
+        self.widget.load_file('first', preserve_current_on_failure=True)
+        current, pending = MagicMock(), MagicMock()
+        for player in (current, pending):
+            player.process.poll.return_value = None
+            player.retiring = True
+        current.events.return_value = iter([
+            {'kind': 'extractor_diagnostic', 'classification': 'http_429'},
+        ])
+        pending.events.return_value = iter([
+            {'kind': 'extractor_diagnostic', 'classification': 'http_403'},
+            {'kind': 'extractor_diagnostic', 'classification': ['http_429']},
+            {'kind': 'extractor_diagnostic', 'classification': 'secret-source'},
+            {'kind': 'error', 'detail': 'failed'},
+        ])
+        self.widget.waiting = None
+        self.widget.current, self.widget.pending = current, pending
+        observed = []
+        self.widget.status_changed.connect(lambda state, detail: observed.append((state, self.widget.extractor_hint)))
+        with self.assertLogs('zaptux.audio', level='WARNING'):
+            self.widget._tick()
+        self.assertEqual(self.widget.extractor_hint, 'http_403')
+        self.assertIn(('error', 'http_403'), observed)
+        current.events.return_value = iter([{'kind': 'extractor_diagnostic', 'classification': 'http_429'}])
+        with self.assertLogs('zaptux.audio', level='WARNING'):
+            self.widget._tick()
+        self.assertEqual(self.widget.extractor_hint, 'http_403')
+        self.widget.load_file('second')
+        self.assertIsNone(self.widget.extractor_hint)
+        self.widget.extractor_hint = 'http_403'
+        self.assertTrue(self.widget.cancel_pending())
+        self.assertIsNone(self.widget.extractor_hint)
+        self.widget.extractor_hint = 'http_429'
+        self.assertFalse(self.widget.cancel_pending())
+        self.assertIsNone(self.widget.extractor_hint)
+        self.widget.current = None
+        self.widget.retired = []
+
+    def test_extractor_hint_only_published_for_pending_worker_error(self):
+        for outcome in ('timeout', 'cancel', 'startup_failure', 'handoff_failure',
+                        'worker_exit', 'other_player_error', 'success'):
+            with self.subTest(outcome=outcome):
+                self.widget.load_file('source', preserve_current_on_failure=True)
+                player = MagicMock()
+                player.process.poll.return_value = None
+                player.retiring = True
+                player.image = None
+                player.events.return_value = iter([
+                    {'kind': 'extractor_diagnostic', 'classification': 'http_403'},
+                ])
+                self.widget.waiting = None
+                self.widget.pending = player
+                with self.assertLogs('zaptux.audio', level='WARNING'):
+                    self.widget._tick()
+                self.assertIsNone(self.widget.extractor_hint)
+                if outcome == 'cancel':
+                    self.widget.cancel_pending()
+                elif outcome == 'success':
+                    self.widget.phase = 'unmuting'
+                    self.widget.handoff_mute_request = 4
+                    player.events.return_value = iter([
+                        {'kind': 'mute_ack', 'mute': 'no', 'request': 4},
+                        {'kind': 'extractor_diagnostic', 'classification': 'http_429'},
+                    ])
+                    with self.assertLogs('zaptux.audio', level='WARNING'):
+                        self.widget._tick()
+                    self.assertEqual(self.widget.status[0], 'loaded')
+                    self.widget.current = None
+                elif outcome == 'other_player_error':
+                    other = MagicMock()
+                    other.retiring = True
+                    other.events.return_value = iter([{'kind': 'error', 'detail': 'failed'}])
+                    self.widget.pending = other
+                    with self.assertLogs('zaptux.audio', level='WARNING'):
+                        self.widget._tick()
+                else:
+                    with self.assertLogs('zaptux.audio', level='WARNING'):
+                        self.widget._fail('timeout' if outcome == 'timeout' else 'error',
+                                          category=outcome, player=player)
+                self.assertIsNone(self.widget.extractor_hint)
+                self.widget.pending = None
+                self.widget.retired = []
+
+    def test_untrusted_extractor_class_is_not_logged(self):
+        player = MagicMock()
+        player.process.pid = 123
+        player.process.poll.return_value = None
+        player.retiring = True
+        player.events.return_value = iter([
+            {'kind': 'extractor_diagnostic', 'classification': 'secret-source'},
+            {'kind': 'extractor_diagnostic', 'classification': ['http_403']},
+            {'kind': 'extractor_diagnostic', 'classification': 'http_403'},
+        ])
+        self.widget.current = player
+        with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+            self.widget._tick()
+        self.assertEqual([r.__dict__['extractor_class'] for r in captured.records], ['http_403'])
+        self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
+        self.widget.current = None
+
+    def test_startup_failure_diagnostic_never_logs_source_or_exception(self):
+        secret = 'https://user:password@example.invalid/video?token=secret'
+        self.widget.load_file(secret)
+        with (patch('video.Player', side_effect=OSError('private error ' + secret)),
+              self.assertLogs('zaptux.audio', level='WARNING') as captured):
+            self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'private error ' + secret))
+        record = captured.records[0]
+        self.assertEqual(record.__dict__['category'], 'startup_failure')
+        self.assertEqual(record.__dict__['phase'], 'loading')
+        self.assertGreaterEqual(record.__dict__['duration_seconds'], 0)
+        self.assertEqual((record.__dict__['capacity_used'], record.__dict__['capacity_max']), (0, 3))
+        self.assertNotIn(secret, record.getMessage())
+        self.assertNotIn('private error', record.getMessage())
+        self.assertIsNone(record.exc_info)
+
+    def test_worker_error_diagnostic_does_not_log_detail(self):
+        secret = 'token=private-worker-error'
+        self.widget.load_file('private-source')
+        player = MagicMock()
+        player.events.return_value = iter([{'kind': 'error', 'detail': secret}])
+        player.retiring = True
+        self.widget.waiting = None
+        self.widget.pending = player
+        try:
+            with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+                self.widget._tick()
+            self.assertEqual(self.widget.status, ('error', secret))
+            record = captured.records[0]
+            self.assertEqual((record.__dict__['category'], record.__dict__['phase']), ('worker_error', 'loading'))
+            self.assertEqual((record.__dict__['capacity_used'], record.__dict__['capacity_max']), (1, 3))
+            self.assertNotIn(secret, record.getMessage())
+        finally:
+            self.widget.retired = []
+
+    def test_current_end_file_and_async_diagnostics_are_structured_and_private(self):
+        for event, expected in (
+            ({'error_kind': 'end_file', 'mpv_reason': 4, 'mpv_error': -13}, (4, -13, None, None)),
+            ({'error_kind': 'async', 'mpv_event_id': 5, 'mpv_error': -4, 'request': 1}, (None, -4, 5, 1)),
+            ({'error_kind': 'end_file', 'mpv_reason': 'private', 'mpv_error': True}, (None, None, None, None)),
+        ):
+            with self.subTest(event=event):
+                player = MagicMock()
+                player.process.pid = 123
+                player.process.poll.return_value = None
+                player.retiring = True
+                player.events.return_value = iter([dict(event, kind='error', detail='private-source')])
+                self.widget.current = player
+                with self.assertLogs('zaptux.audio', level='INFO') as captured:
+                    self.widget._tick()
+                record = next(r for r in captured.records if getattr(r, 'category', None) == 'worker_error')
+                self.assertEqual(record.__dict__['role'], 'current')
+                self.assertEqual((record.__dict__['mpv_reason'], record.__dict__['mpv_error'],
+                                  record.__dict__['mpv_event_id'], record.__dict__['request']), expected)
+                self.assertTrue(any(getattr(r, 'reason', None) == 'worker_error' for r in captured.records))
+                self.assertNotIn('private', repr([r.__dict__ for r in captured.records]))
+                self.widget.retired = []
+
+    def test_cancellation_stop_and_exit_context(self):
+        self.widget.load_file('private-source')
+        with self.assertLogs('zaptux.audio', level='INFO') as captured:
+            self.widget.load_file('another-private-source')
+            self.widget.cancel_pending()
+            self.widget.stop()
+        reasons = [getattr(r, 'reason', None) for r in captured.records]
+        self.assertIn('superseded', reasons)
+        self.assertIn('cancelled', reasons)
+        self.assertIn('stop', reasons)
+        self.assertNotIn('private', repr([r.__dict__ for r in captured.records]))
+
+        player = MagicMock()
+        player.process.pid = 123
+        player.process.poll.return_value = -9
+        player.retiring = False
+        player.events.return_value = iter(())
+        player.volume_sent = self.widget.volume
+        player.volume_inflight = False
+        self.widget.current = player
+        with self.assertLogs('zaptux.audio', level='INFO') as captured:
+            self.widget._tick()
+        record = next(r for r in captured.records if getattr(r, 'category', None) == 'worker_exit')
+        self.assertEqual((record.__dict__['role'], record.__dict__['returncode']), ('current', -9))
+        self.widget.retired = []
+
+    def test_retirement_deadline_and_reap_exit_diagnostics(self):
+        player = Player.__new__(Player)
+        player.process = MagicMock()
+        player.process.pid = 123
+        player.process.returncode = -9
+        player.process.poll.side_effect = [None, None, -9, -9]
+        player.kill_at = 0
+        player.resources = MagicMock()
+        with patch('video.os.killpg') as kill, self.assertLogs('zaptux.audio', level='INFO') as captured:
+            self.assertFalse(player.reap())
+            self.assertTrue(player.reap())
+        self.assertEqual(kill.call_count, 2)
+        self.assertEqual(captured.records[0].__dict__['reason'], 'retirement_deadline')
+        self.assertEqual(captured.records[1].__dict__['returncode'], -9)
+        player.resources.close.assert_called_once()
+
+    def test_capacity_timeout_diagnostic(self):
+        retired = [MagicMock(), MagicMock(), MagicMock()]
+        for player in retired:
+            player.reap.return_value = False
+        self.widget.retired = retired
+        try:
+            self.widget.load_file('secret-source', timeout=1)
+            self.widget.deadline = 0
+            with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+                self.widget._tick()
+            self.assertEqual(self.widget.status, ('timeout', None))
+            record = captured.records[0]
+            self.assertEqual((record.__dict__['category'], record.__dict__['phase']), ('timeout', 'waiting_capacity'))
+            self.assertEqual((record.__dict__['capacity_used'], record.__dict__['capacity_max']), (3, 3))
+            self.assertNotIn('secret-source', record.getMessage())
+        finally:
+            self.widget.retired = []
+
+    def test_oversized_start_packet_retires_current(self):
+        old = self.ready()
+        self.widget.load_file('x' * 40000)
+        self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIn('IPC size limit', str(self.widget.status[1]))
+        self.assertIsNone(self.widget.current)
+        self.wait(lambda: old.process.poll() is not None)
+
+    def test_preserve_current_on_startup_error_and_timeout(self):
+        old = self.ready()
+        states = []
+        self.widget.status_changed.connect(lambda state, detail: states.append((state, detail)))
+        self.widget.load_file('x' * 40000, preserve_current_on_failure=True)
+        self.wait(lambda: self.widget.status[0] == 'error')
+        detail = self.widget.status[1]
+        assert isinstance(detail, str)
+        self.assertIn('IPC size limit', detail)
+        self.assertIs(self.widget.current, old)
+        self.assertIsNone(self.widget.pending)
+        self.assertNotIn('idle', [state for state, _ in states])
+        fifo = str(Path(self.tmp.name) / 'preserve-blocked')
+        os.mkfifo(fifo)
+        try:
+            self.widget.load_file(fifo, timeout=.5, preserve_current_on_failure=True)
+            self.wait(lambda: self.widget.pending is not None)
+            pending = self.widget.pending
+            assert pending is not None
+            self.wait(lambda: self.widget.status[0] == 'timeout')
+            self.assertEqual(self.widget.status, ('timeout', None))
+            self.assertIs(self.widget.current, old)
+            self.assertIsNone(self.widget.pending)
+            self.wait(lambda: pending.process.poll() is not None)
+            self.assertIsNone(old.process.poll())
+            self.assertEqual(old.mute, 'no')
+        finally:
+            os.unlink(fifo)
+
+    def test_preserve_current_on_incoming_error(self):
+        old = self.ready()
+        self.widget.load_file(str(Path(self.tmp.name) / 'missing-preserve'),
+                              preserve_current_on_failure=True)
+        self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIs(self.widget.current, old)
+        self.assertIsNone(self.widget.pending)
+        self.assertIsNone(old.process.poll())
+        self.assertEqual(old.mute, 'no')
+
+    def test_preserve_timeout_during_muting_restores_audio(self):
+        old = self.ready()
+        self.widget.load_file(self.video, preserve_current_on_failure=True)
+        self.wait(lambda: self.widget.phase == 'muting')
+        pending = self.widget.pending
+        assert pending is not None
+        self.widget.deadline = 0
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('timeout', None))
+        self.assertIs(self.widget.current, old)
+        self.assertIsNone(self.widget.pending)
+        self.wait(lambda: pending.process.poll() is not None)
+        self.wait(lambda: old.mute == 'no')
+
+    def test_preserve_failure_during_unmute_reaps_before_restoring_audio(self):
+        old = self.ready()
+        self.widget.load_file(self.video, preserve_current_on_failure=True)
+        self.wait(lambda: self.widget.phase == 'unmuting')
+        pending = self.widget.pending
+        assert pending is not None
+        self.assertEqual(old.mute, 'yes')
+        self.widget._fail('error', 'incoming failed')
+        self.assertEqual(self.widget.status, ('error', 'incoming failed'))
+        self.assertIs(self.widget.current, old)
+        self.assertIsNone(self.widget.pending)
+        self.assertIsNotNone(self.widget.restore_after)
+        self.assertEqual(old.mute, 'yes')
+        self.wait(lambda: self.widget.restore_after is None)
+        self.assertIsNotNone(pending.process.poll())
+        self.wait(lambda: old.mute == 'no')
+        self.assertEqual(self.widget.status, ('error', 'incoming failed'))
+
+    def test_preserve_is_per_load_and_not_sticky(self):
+        old = self.ready()
+        self.widget.load_file('x' * 40000, preserve_current_on_failure=True)
+        self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIs(self.widget.current, old)
+        self.widget.load_file('x' * 40000)
+        self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIsNone(self.widget.current)
+        self.wait(lambda: old.process.poll() is not None)
+
+    def test_failure_timeout_retire_previous_and_cancel_keeps_previous(self):
+        old = self.ready()
+        self.widget.load_file(str(Path(self.tmp.name) / 'missing'))
+        self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIsNone(self.widget.current)
+        self.wait(lambda: old.process.poll() is not None)
+        old = self.ready()
+        fifo = str(Path(self.tmp.name) / 'blocked')
+        os.mkfifo(fifo)
+        try:
+            self.widget.load_file(fifo, timeout=.5)
+            self.wait(lambda: self.widget.pending is not None)
+            blocked = self.widget.pending
+            assert blocked is not None
+            self.wait(lambda: self.widget.status[0] == 'timeout')
+            self.wait(lambda: blocked.process.poll() is not None)
+            self.assertIsNone(self.widget.current)
+            self.wait(lambda: old.process.poll() is not None)
+            old = self.ready()
+            self.widget.load_file(fifo)
+            self.wait(lambda: self.widget.pending is not None)
+            pending = self.widget.pending
+            assert pending is not None
+            self.assertTrue(self.widget.cancel_pending())
+            self.wait(lambda: pending.process.poll() is not None)
+            self.assertIs(self.widget.current, old)
+        finally:
+            os.unlink(fifo)
+
+
+if __name__ == '__main__':
+    unittest.main()

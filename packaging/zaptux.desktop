@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ZapTux
+Comment=Your personal virtual television
+Exec=AppRun
+Icon=zaptux
+Terminal=false
+Categories=AudioVideo;Player;Video;

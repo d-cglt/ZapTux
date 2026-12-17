@@ -1,0 +1,91 @@
+ZapTux 0.0.1 beta: local x86_64 AppImage
+========================================
+
+This is a host-derived build recipe, not a reproducible-bytes or distribution-
+independent build. Build on a trusted Linux x86_64 host with Python 3, PySide6,
+shiboken6, yt_dlp, libmpv.so.2, mpv, ffprobe, node, qtpaths6, ldconfig, ldd,
+and mksquashfs (zstd support). On Fedora, if the selected SDL2 compatibility
+library loads SDL3, the SDL3 x86_64 RPM and its installed license file are also
+required. The Python running the script supplies Python,
+PySide6, shiboken6, and yt_dlp. The host supplies the other tools and Qt
+plugins. Use mutually compatible Qt and PySide6 packages. The type-2 x86_64
+AppImage runtime is an explicit input; obtain and verify it independently.
+Only run this recipe against trusted binaries: ldd can execute code on some
+systems. The builder does not download, install, or publish anything.
+
+  python3 packaging/build-appimage.py --runtime /path/to/type-2-runtime-x86_64
+  ./build/ZapTux-0.0.1-beta-x86_64.AppImage --appimage-extract-and-run --package-check
+  ./build/ZapTux-0.0.1-beta-x86_64.AppImage
+
+--output selects another output path. The experimental --ffmpeg-prefix option
+uses a staged FFmpeg 9 installation with seven shared-library SONAMEs in lib/
+and ffprobe in bin/. It requires a new --output path and rejects discovered FDK
+libraries or FFmpeg dependencies resolved outside that stage. Build flags,
+artifact verification and limitations are recorded in SOURCE-REVIEW.md. This
+option is not a license check or a guarantee about dynamically loaded libraries.
+
+--mpv-prefix additionally selects both bin/mpv and lib/libmpv.so.2 from one
+local staging prefix. It requires --ffmpeg-prefix and therefore a new output
+path; the AppImage must not mix a staged libmpv with the system mpv executable.
+See SOURCE-REVIEW.md for the LGPL-mode trial's build flags and checks. The option
+selects files, not a particular license or a verified build.
+
+Normal AppImage execution requires a
+working FUSE configuration; --appimage-extract-and-run avoids that requirement
+at the cost of extracting to temporary storage. The package check exercises
+Qt import, libmpv creation, tool versions, a decoded local video frame, and a
+Python child process. Older candidates contain a weaker check that did not verify
+a frame was produced. It is not a GUI, audio, YouTube, or portability test. Node is bundled,
+but yt-dlp's JavaScript runtime selection depends on the bundled yt-dlp's own
+configuration and version; bundling Node alone does not guarantee YouTube works.
+
+The app bundles Python (excluding unused Tkinter, Readline, GDBM adapters,
+sampling-profiler and build files), selected Qt plugins and Python packages,
+yt-dlp and mpv. It keeps the QtCore, QtGui, QtNetwork and QtWidgets bindings;
+QtAsyncio, the deployment scripts and unused extension modules and stubs are
+excluded. Native Qt dependencies of retained plugins are kept. The dependency
+scan fails if a retained binary would pull in Qt HttpServer, Readline or GDBM.
+The platform
+plugins are limited to X11, Wayland and offscreen. The image plugin allowlist
+keeps common Qt image formats; it does not change mpv playback formats. The
+XDG desktop portal integration is retained, but KDE/GTK themes, custom styles and
+Wayland decoration plugins are excluded in favor of Qt's standard appearance.
+Other bundled tools and libraries include
+ffprobe, Node, libmpv, and many ELF dependencies discovered by ldd. It retains
+host glibc and loader, and can still use host services, drivers, libraries,
+fonts, certificates, desktop integrations and configuration. Dynamically loaded
+libraries are not exhaustively identified. The build host's glibc and library
+versions may prevent running on older or different distributions. This has not
+been established to be self-contained. Online services and formats may change.
+
+The builder includes MIMALLOC-NOTICE.txt for the reviewed Fedora Python 3.15.2
+build. A different host Python or allocator requires its own notice review;
+this notice does not establish coverage for all bundled components.
+
+This beta is for local use; no redistribution clearance is implied. Bundled
+third-party components have their own licenses (including possible source and
+notice obligations); audit and supply their complete corresponding notices and
+source offers as applicable before distributing any artifact. The runtime's
+license must also be verified. The current icon's license has not been verified;
+see ICON-LICENSE.txt.
+
+For the specific candidate identified in BUNDLED-INVENTORY.txt, on the same RPM
+host, collect installed package license files and source-RPM identifiers for review:
+
+  python3 packaging/collect-rpm-notices.py build/ZapTux-0.0.1-beta-x86_64.AppImage build/license-review
+
+For a different artifact, pass its own bundled inventory with --inventory.
+The output directory must not already exist. The script checks the artifact hash
+and installed RPM versions, but relies on the inventory's historical file matches;
+it does not recompare the payload or verify RPM authenticity. Missing license files
+and packages are listed in REVIEW.txt. This is a local review aid, not complete
+notices, corresponding source, a source offer, or evidence of distribution
+compliance. It does not modify the AppImage or handle other builds; a new artifact
+needs a new inventory and audit. Source RPM names and upstream URLs do not establish
+availability or correspondence. Obtain and verify the actual sources, patches, build
+configuration and required notices; assess GPL/LGPL obligations and library
+replacement/relinking and installation information with qualified advice. AppRun
+sets LD_LIBRARY_PATH and an explicit libmpv path, but replacement has not been
+tested and this is not a replacement procedure. Verify the runtime's origin,
+version, license and embedded components independently; its hash alone is not
+provenance. Do not distribute on the basis of this collection alone.
