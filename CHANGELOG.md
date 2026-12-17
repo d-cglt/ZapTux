@@ -1,31 +1,21 @@
 # Changelog
 
-## 0.0.1 beta — in preparation
+## 0.0.1
 
-ZapTux is an experimental Linux virtual TV. A local AppImage candidate is available; nothing has been published.
+The first ZapTux release lets you build your own virtual TV lineup on Linux.
 
-### Added
+### Highlights
 
-- Numbered channels with setup, editing, import/export and persistent settings.
-- Playback of local files and direct streams, plus experimental virtual-TV sessions for local folders, YouTube playlists and supported channel uploads.
-- Fullscreen and borderless viewing, channel navigation, a configurable banner and volume control.
-- Optional YouTube source-resolution preferences with fallback, applied on the next video load; higher preferences use render frames up to 2160p.
-- Offline static and hiss, automatic retry for offline virtual channels, and experimental recovery when sources change.
-- Process-isolated playback with frame-gated channel handoff and asynchronous cleanup.
-- A local AppImage build and the user-supplied retro TV logo for the application window.
+- Create numbered channels from local videos, folders and online streams.
+- Turn supported YouTube playlists and channel uploads into virtual TV channels.
+- Watch in fullscreen or a resizable window, with a channel banner and volume control.
+- Choose your preferred YouTube quality, up to 2160p when available.
+- Enjoy smooth channel switching, with automatic retries for some temporary streaming failures.
+- See and hear TV static when a channel is unavailable.
+- Organize channels with drag-and-drop, and import or export channel lists.
 
-### Improved
+### Good to know
 
-- Borderless window dragging, resizing, rounded corners and fullscreen transitions.
-- Session restoration, YouTube discovery and same-channel transitions.
-- Channel setup with drag-and-drop, separators, locked numbers and activation controls.
-- Playback failure handling, loading timeouts and audio handoffs, including bounded retries for extractor sign-in hints.
-
-### Known limitations
-
-- Numeric channel entry and generic playlist playback are not implemented.
-- Virtual-TV recovery, source changes, cancellation, cleanup and rendering performance need further verification. Equal-count YouTube playlist changes may be missed.
-- Configuration repair is manual. Discovery and session caches may contain source URLs, local paths and titles in plaintext.
-- Supported dependency versions and clean-system compatibility are not established. Distribution review, including the logo's license, remains open.
-
-See [README.md](README.md), [app/README.md](app/README.md) and [ROADMAP.md](ROADMAP.md) for usage, limitations and remaining work.
+- Availability and playback depend on the source, network and installed media support.
+- Generic playlists as a single channel and numeric channel entry are not yet supported.
+- High-resolution playback can require more system resources.

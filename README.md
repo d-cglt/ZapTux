@@ -1,10 +1,10 @@
 # ZapTux
 
-ZapTux is an experimental, keyboard-driven virtual TV for Linux. The **0.0.1 beta** is an early, incomplete MVP: playback, platform compatibility, installation and resource cleanup still need broader verification. Source availability and performance can vary. See [ROADMAP.md](ROADMAP.md) for outstanding work and [CHANGELOG.md](CHANGELOG.md) for beta notes and development history.
+ZapTux is a keyboard-driven virtual TV for Linux. Create your own channel lineup from local video folders, online streams and YouTube playlists. See [CHANGELOG.md](CHANGELOG.md) for the 0.0.1 release notes and [ROADMAP.md](ROADMAP.md) for planned improvements.
 
 ## Local AppImage candidate
 
-See [packaging/BUILDING.txt](packaging/BUILDING.txt) for the host-derived AppImage build recipe. Build outputs and local review materials under `build/` are excluded from Git; a fresh checkout does not include them. The current local x86-64 candidate passed package checks; earlier candidates played YouTube uploads, live and playlist sources with sound on the development machine running Fedora 45 KDE. The project owner considers this a beta candidate, while the dependency notice and corresponding-source review remains incomplete; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md). No legal compliance determination is claimed. Fedora 45 is the proposed first target, not a general Linux compatibility claim. Earlier candidates failed on Ubuntu 22.04 and Alpine; clean desktop launch and Setup persistence remain unverified.
+See [packaging/BUILDING.txt](packaging/BUILDING.txt) for the host-derived AppImage build recipe. Build outputs and local review materials under `build/` are excluded from Git; a fresh checkout does not include them. The current local x86-64 candidate passed package checks; earlier candidates played YouTube uploads, live and playlist sources with sound on the development machine running Fedora 45 KDE. Fedora 45 is the proposed first target, not a general Linux compatibility claim. Earlier candidates failed on Ubuntu 22.04 and Alpine; clean desktop launch and Setup persistence remain unverified.
 
 ## Run from source
 
@@ -26,7 +26,8 @@ On an empty configuration, Setup opens automatically. Under Channels, insert a c
 
 - **Files and streams:** local files and direct URLs are attempted through libmpv, including HTTP HLS streams. Supported containers, codecs and protocols depend on the installed build; a `.m3u8` HLS stream is not a generic channel playlist.
 - **Folders:** existing local directories become experimental virtual-TV channels. Discovery is non-recursive and probes files with these extensions: `.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.m4v`, `.mpeg`, `.mpg`, `.ts`, `.m2ts`, `.ogv`, `.wmv` and `.flv`. A matching extension does not guarantee playback; files without video are excluded.
-- **YouTube:** playlist URLs containing `list=` and supported channel homepages or `/videos` pages use experimental virtual-TV scheduling of playlist entries or uploads. Explicit `/live` URLs are attempted directly. Site availability, authentication, DRM, extraction changes and installed tools can prevent playback.
+- **YouTube:** playlist URLs containing `list=` and supported channel homepages or `/videos` pages use virtual-TV scheduling of playlist entries or uploads. Explicit `/live` URLs are attempted directly.
+- **Other online services:** URLs supported by yt-dlp can also be attempted through mpv; the user confirmed a Twitch live stream worked. Support varies by site, stream, installed tools and available formats; not every yt-dlp-supported source is guaranteed to work.
 - **Channel-list import/export:** Setup exports and replaces lists using ZapTux's versioned JSON format. “Add from list” inserts channels from JSON or M3U, from a local file or HTTP(S) URL. This imports entries as separate channels; it is **not** generic M3U playlist playback as one channel. Other generic local/remote playlist playback is not supported.
 
 Folder and YouTube sessions start at a random video and offset, retain their order while active, and can optionally shuffle. They advance while away and renew after three hours away; clean shutdown checkpoints sessions. Discovery and startup can be slow, and changes to a source may not be reflected immediately.
@@ -51,10 +52,10 @@ Numeric channel entry is not implemented. Volume starts at 100% each launch; the
 - Settings are stored as `settings.json` under Qt's per-user `AppConfigLocation` for organization/application `ZapTux`. Invalid or unreadable settings are not automatically overwritten: back up and repair or move the file manually, then restart. Avoid concurrent writers.
 - Private per-launch `audio-<pid>.log` files in Qt's ZapTux cache record playback channel numbers, failure categories and player events without source URLs or error text. They can reveal viewing activity and are not automatically deleted.
 - Discovery and session caches live under Qt's per-user `CacheLocation` for ZapTux. They can contain media URLs, local paths and titles **in plaintext**, including sensitive URL parameters; avoid secrets in sources if this is unacceptable. Abrupt termination does not checkpoint sessions. See [app/README.md](app/README.md) for cache details and recovery.
-- No complete clean-system installation, native X11/Wayland acceptance, or AppImage distribution and third-party license compliance is claimed. This beta is not a production-ready release.
+- Compatibility with Linux distributions and display backends varies; the local AppImage has not been tested on every system.
 
 ## License and development
 
-ZapTux's own code is MIT licensed; see [LICENSE](LICENSE). Third-party dependencies have separate licenses and distribution requirements; consult [ARCHITECTURE.md](ARCHITECTURE.md#development-and-distribution-constraints). The setup About information is preliminary, not a distribution compliance review.
+ZapTux's own code is MIT licensed; see [LICENSE](LICENSE). Third-party components have their own licenses.
 
 For component documentation and test commands, see [app/README.md](app/README.md), [virtual_tv/README.md](virtual_tv/README.md), and [ROADMAP.md](ROADMAP.md). The separate [rendering prototype](prototype/) and [isolation experiment](isolation/README.md) are development experiments, not the current app backend.

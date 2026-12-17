@@ -1,6 +1,6 @@
- # MVP roadmap
+# MVP roadmap
 
-The MVP remains experimental. The current local build is `build/ZapTux-0.0.1-beta-logo-x86_64.AppImage`; earlier AppImages were removed. See [ARCHITECTURE.md](ARCHITECTURE.md), [app/README.md](app/README.md), and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md) for technical details and limitations.
+The local 0.0.1 release candidate is `build/ZapTux-0.0.1-candidate-x86_64.AppImage`. See [ARCHITECTURE.md](ARCHITECTURE.md), [app/README.md](app/README.md), and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md) for technical details and limitations.
 
 ## 1. Playback foundation
 
@@ -50,7 +50,7 @@ The MVP remains experimental. The current local build is `build/ZapTux-0.0.1-bet
 - [ ] Complete graphical automated verification. On 2026-12-16, offscreen suites passed for app (213, one skipped), setup (103), virtual TV (70), channels (17), mpv handoff (34), isolation (23), packaging (18), handoff lab (5) and timeline (6). The prototype suite ran 9 tests with 2 OpenGL failures under the unsupported offscreen backend; graphical verification remains open.
 - [ ] Investigate the intermittent offline-static frame-change failure. The app suite and six isolated reruns passed, but the earlier two failures remain unexplained.
 - [ ] Complete the README with verified installation, controls, configuration, source formats and limitations.
-- [ ] Prepare the local 0.0.1 beta AppImage without publishing. The current logo build passed its host extract-and-run package check; broader compatibility is not established.
+- [ ] Verify the local 0.0.1 release candidate interactively. Host FUSE and extract-and-run package checks passed; broader compatibility remains unverified.
 - [ ] Review remaining acceptance criteria and document any blockers.
 - [ ] Before distribution, complete dependency, source and license review. The user reports that the static video was generated and the logo was adapted from SVG Repo; verify the icon's source and terms. See [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 - [ ] Before sharing on GitHub, review the initial staged files and run a dedicated secret scanner; a limited local pattern scan found no matches in 109 text files.
