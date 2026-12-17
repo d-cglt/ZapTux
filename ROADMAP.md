@@ -1,6 +1,6 @@
 # MVP roadmap
 
-The local 0.0.1 release candidate is `build/ZapTux-0.0.1-candidate-x86_64.AppImage`. See [ARCHITECTURE.md](ARCHITECTURE.md), [app/README.md](app/README.md), and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md) for technical details and limitations.
+Version 0.0.1 is published in the private GitHub repository with the tested AppImage. See [ARCHITECTURE.md](ARCHITECTURE.md), [app/README.md](app/README.md), and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md) for technical details and limitations.
 
 ## 1. Playback foundation
 
