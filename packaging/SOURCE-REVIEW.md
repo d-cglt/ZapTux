@@ -1,5 +1,37 @@
 # Candidate source and license review — not clearance
 
+## Streamlink packaging (local candidate, not cleared)
+
+On 2026-12-18 the local `build/ZapTux-0.0.2-beta-lgpl-x86_64.AppImage`
+(SHA-256 `4a6c95d3037307e0fd863750a87282cd097f13076c3aaee4502f5662e677b86a`)
+passed host FUSE and extract-and-run package checks, including Streamlink 8.6.3,
+yt-dlp, mpv and local media decoding. Real online playback, a clean system and
+artifact-specific licensing, source and notice review remain unverified. The builder
+requires an isolated Streamlink 8.6.3 stage. Packaging unit tests: 20 passed;
+tests use fixtures; a separately installed isolated Streamlink stage also passed the CLI version check. PyPI listed 8.6.3 as its current
+release on that date. Upstream PyPI metadata identifies Streamlink as
+BSD-2-Clause, Python >=3.10, with source at https://github.com/streamlink/streamlink
+and the 8.6.3 source archive at https://pypi.org/project/streamlink/8.6.3/#files.
+The source archive SHA-256 published by PyPI is
+`d3602a2629b62d935a7ddc2f31dcea7797b3780654dcccbd5c3dd5b5f7e380c8`;
+the universal wheel SHA-256 is
+`8279fe4207f49c6a53db0787e9d47ff0e2953a0ac79bbbc1e59ac1a5e586ed6c`.
+These are upstream metadata, not a local artifact verification. Its declared direct
+requirements include certifi, isodate, lxml, pycountry, pycryptodome, PySocks,
+requests, trio, trio-websocket, urllib3 and websocket-client, plus conditional
+requirements on older Python. Transitive requirements and their versions depend
+on resolution; no optional decompression extra is requested.
+
+The stage retains distribution metadata and included license files, but neither
+that nor a source URL proves complete notices or corresponding source. Before
+redistribution, inventory the actual resolved stage and native libraries, verify
+all licenses and bundled notices (including third-party code inside wheels), obtain
+and preserve exact corresponding sources, patches and build inputs, and satisfy
+applicable notice and source obligations. Review the rest of the AppImage and its
+runtime independently as described below. An older artifact inventory does not
+cover this stage. Test isolated host compatibility and live extraction/playback
+on the resulting artifact; neither has been verified here.
+
 Review date: 2026-12-15. This is a working evidence and retrieval plan, not legal advice, a notice bundle, a source offer, or authorization to distribute. No publication was performed. It applies only to `build/ZapTux-0.0.1-beta-x86_64.AppImage`, SHA-256 `0a2b7a72de1c6de828cf2595a89dba1ef701118d3ea39db2e5bae89b2be1f9c6` (checksum verified). See `packaging/BUNDLED-INVENTORY.txt` and the local generated `build/license-review/REVIEW.txt`; their historical host-byte matches do not establish original package provenance, authenticity, or corresponding source. Source RPM names alone are not proof, and a source RPM may not by itself satisfy all applicable corresponding-source requirements.
 
 ## Source-package leads and how to verify them

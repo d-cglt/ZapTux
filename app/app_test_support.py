@@ -57,6 +57,7 @@ class Video(QWidget):
         self.extractor_hint = None
         self.loads = []
         self.load_options = []
+        self.load_methods = []
         self.stopped = False
         self.defer_shutdown = False
         self.volume = 100
@@ -78,6 +79,19 @@ class Video(QWidget):
         self.volume = value
 
     def load_file(self, source, **options):
+        self.load_methods.append('file')
+        self._load(source, options)
+
+    def load_live_race(self, path, timeout=60.0, *, youtube_max_height=0, frame_size=None):
+        self.load_methods.append('live_race')
+        options = {'timeout': timeout}
+        if youtube_max_height:
+            options['youtube_max_height'] = youtube_max_height
+        if frame_size is not None:
+            options['frame_size'] = frame_size
+        self._load(path, options)
+
+    def _load(self, source, options):
         self.extractor_hint = None
         self.loads.append(source)
         self.load_options.append(options)
@@ -86,7 +100,8 @@ class Video(QWidget):
 
     def fail_load(self, state='error', hint=None):
         self.extractor_hint = hint
-        if not self.load_options[-1].get('preserve_current_on_failure', False):
+        if (self.load_methods[-1] != 'live_race'
+                and not self.load_options[-1].get('preserve_current_on_failure', False)):
             if self.handoff.current is not None:
                 self.handoff.retired.add(self.handoff.current)
             self.handoff.current = None

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QLabel,
+    QPushButton,
     QTabWidget,
 )
 
@@ -41,6 +42,7 @@ class OptionsTests(unittest.TestCase):
                 "import_shuffle": False, "aspect_ratio": "16:9", "borderless_windowed": False,
                                 "auto_remove_after": 0, "banner_mode": "auto"})
         self.assertEqual(settings, {"fullscreen": True, "other": {"value": 3}})
+        self.assertFalse(result["auto_renumber"])
         self.assertEqual(result["offline_check_interval_days"], 0)
         self.assertEqual(result["youtube_max_height"], 0)
         self.assertTrue(result["fullscreen"])
@@ -84,6 +86,25 @@ class OptionsTests(unittest.TestCase):
         assert result is not None
         self.assertEqual([result[key] for key in settings], ["windowed", "channel", 7, False, False, "16:9", False, 3])
         self.assertEqual(settings, original)
+
+    def test_legacy_auto_renumber_values_do_not_compact_and_save_disabled(self):
+        for value in (False, True, 0, 1, "true", None):
+            with self.subTest(value=value):
+                settings = {"auto_renumber": value, "channels": [
+                    {"number": 5, "name": "Existing", "type": "url", "source": "https://example.org"}
+                ]}
+                original = deepcopy(settings)
+                dialog = SetupDialog(settings)
+                item = dialog.table.item(1, 1)
+                assert item is not None
+                item.setText("New")
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertIs(result["auto_renumber"], False)
+                self.assertEqual([(c["number"], c["name"]) for c in result["channels"]],
+                                 [(2, "New"), (5, "Existing")])
+                self.assertEqual(settings, original)
 
     def test_offline_check_interval_load_save_and_invalid_values(self):
         for value in (0, 1, 2147483647):
@@ -150,6 +171,12 @@ class OptionsTests(unittest.TestCase):
         label = options.labelForField(dialog.startup_channel_number)
         assert isinstance(label, QLabel)
         self.assertEqual(label.text(), "Channel number at start")
+        channels_page = tabs.widget(0)
+        assert channels_page is not None
+        renumber_buttons = [button for button in channels_page.findChildren(QPushButton)
+                            if button.text() == "Renumber"]
+        self.assertEqual(len(renumber_buttons), 1)
+        self.assertFalse(page.isAncestorOf(renumber_buttons[0]))
         for checkbox in (dialog.borderless_windowed, dialog.always_on_top, dialog.import_shuffle):
             _row, role = cast(tuple[int, QFormLayout.ItemRole], options.getWidgetPosition(checkbox))
             self.assertEqual(role, QFormLayout.ItemRole.FieldRole)
@@ -206,6 +233,9 @@ class OptionsTests(unittest.TestCase):
                 dialog.startup_window.setCurrentIndex(dialog.startup_window.findData("fullscreen"))
                 dialog.startup_channel_number.setValue(8)
                 dialog.borderless_windowed.setChecked(True)
+                item = dialog.table.item(1, 1)
+                assert item is not None
+                item.setText("Unsaved channel")
                 dialog.auto_remove_after.setValue(9)
                 dialog.offline_check_interval_days.setValue(7)
                 if close:

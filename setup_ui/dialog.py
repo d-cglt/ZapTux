@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from uuid import uuid4
 
 from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDrag  # noqa: F401 - used by ChannelTable's lazy import
+from PySide6.QtGui import QDrag  # noqa: F401 - used by ChannelTable's lazy import
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -33,11 +33,12 @@ from PySide6.QtWidgets import (
 from channels.models import legacy_shuffle_seed
 from setup_ui.channel_table import ChannelTable
 from setup_ui.list_format import apply_import_shuffle, parse_list, serialize_list
-from setup_ui.separator_plan import shift_following_groups
 from virtual_tv.discovery import youtube_channel_url
 
 MAX_LIST_BYTES = 5 * 1024 * 1024
 LIST_TIMEOUT_MS = 30000
+# QTableWidget materializes five items per row; bound memory and UI work.
+MAX_CHANNEL_ROW = 10000
 
 TYPES = ("url", "file", "playlist", "directory")
 FIELDS = ("number", "name", "source")
@@ -138,13 +139,14 @@ class Separator:
 class SetupDialog(QDialog):
     """Edit a settings dictionary. result_settings() is None unless saved."""
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, *, current_channel_number=None):
         super().__init__(parent)
         if not isinstance(settings, dict):
             raise TypeError("settings must be a dictionary")
         self._settings = deepcopy(settings)
         self._result_settings = None
         self._preview_active = False
+        self._number_edit_active = False
         self._list_reply = None
         self._list_progress = None
         self._list_timer = QTimer(self)
@@ -178,8 +180,14 @@ class SetupDialog(QDialog):
             if channel.get("shuffle_seed") is None:
                 channel["shuffle_seed"] = legacy_shuffle_seed(channel["number"], channel["name"], channel["type"], channel["source"])
         self._channels.sort(key=lambda channel: channel["number"])
-        self._rows = list(self._channels) + [Separator(value) for value in self._separators]
-        self._sort_rows()
+        self._original_channels = {channel["number"]: channel for channel in self._channels}
+        self._rows: list[dict | None] = []
+        self._sheet_error = None
+        try:
+            self._replace_channels(self._channels)
+        except ValueError as exc:
+            self._sheet_error = str(exc)
+            self._channels = []
         self.setWindowTitle("ZapTux Setup")
         self.resize(720, 420)
         self.table = ChannelTable(0, 5, self)
@@ -195,26 +203,25 @@ class SetupDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(2, self.table.horizontalHeader().ResizeMode.Stretch)
         self.table.itemChanged.connect(self._item_changed)
 
-        add = QPushButton("Insert channel")
-        separator = QPushButton("Insert separator")
+        insert = QPushButton("Insert")
         renumber = QPushButton("Renumber")
-
-        lock = QPushButton("Lock / Unlock")
         active = QPushButton("Activate / Deactivate")
         delete = QPushButton("Delete")
-        add.clicked.connect(self.insert_channel)
-        separator.clicked.connect(self.insert_separator)
+        insert.clicked.connect(self.insert_empty_row)
         renumber.clicked.connect(self.renumber_channels)
-
-        lock.clicked.connect(self.toggle_lock)
         active.clicked.connect(self.toggle_active)
         delete.clicked.connect(self.delete_channel)
         actions = QHBoxLayout()
-        for button in (add, separator, renumber, lock, active, delete):
+        for button in (insert, renumber, active, delete):
             actions.addWidget(button)
         actions.addStretch()
         channel_page = QWidget()
         channel_layout = QVBoxLayout(channel_page)
+        if self._sheet_error:
+            warning = QLabel(f"Cannot edit this channel list: {self._sheet_error} No settings can be saved here.")
+            warning.setWordWrap(True)
+            channel_layout.addWidget(warning)
+            self.table.setEnabled(False)
         channel_layout.addWidget(self.table)
 
         channel_layout.addLayout(actions)
@@ -225,6 +232,7 @@ class SetupDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(callback)
             list_actions.addWidget(button)
+
         list_actions.addStretch()
         channel_layout.addLayout(list_actions)
 
@@ -254,7 +262,7 @@ class SetupDialog(QDialog):
         self.startup_channel.addItem("Last channel", "last")
         self.startup_channel.addItem("Specified channel", "channel")
         self.startup_channel_number = QSpinBox()
-        self.startup_channel_number.setRange(0, 2147483647)
+        self.startup_channel_number.setRange(1, 2147483647)
         self.borderless_windowed = QCheckBox("Borderless when windowed")
         self.always_on_top = QCheckBox("Always on top")
         self.import_shuffle = QCheckBox("Shuffle newly imported folders and playlists")
@@ -292,6 +300,7 @@ class SetupDialog(QDialog):
         self.borderless_windowed.setChecked(settings.get("borderless_windowed", False) is True)
         self.always_on_top.setChecked(settings.get("always_on_top", False) is True)
         self.import_shuffle.setChecked(settings.get("import_shuffle", False) is True)
+
         self.startup_channel.currentIndexChanged.connect(
             lambda: self.startup_channel_number.setEnabled(self.startup_channel.currentData() == "channel"))
         self.startup_channel_number.setEnabled(self.startup_channel.currentData() == "channel")
@@ -301,6 +310,7 @@ class SetupDialog(QDialog):
         options.addRow("", self.borderless_windowed)
         options.addRow("", self.always_on_top)
         options.addRow("", self.import_shuffle)
+
         for label, spinbox in (("Deactivate when offline counter reaches", self.auto_remove_after),
                                ("Check offline channels every X days", self.offline_check_interval_days)):
             row = QHBoxLayout()
@@ -319,46 +329,88 @@ class SetupDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        if self._sheet_error:
+            buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(False)
         layout = QVBoxLayout(self)
         layout.addWidget(tabs)
         layout.addWidget(buttons)
         self._refresh()
+        if current_channel_number is not None:
+            for row, entry in enumerate(self._rows):
+                if entry is not None and entry is self._original_channels.get(current_channel_number):
+                    self.table.setCurrentCell(row, 0)
+                    self.table.selectRow(row)
+                    self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+                    item = self.table.item(row, 0)
+                    if item is not None:
+                        self.table.scrollToItem(item)
+                    break
 
-    def _sort_rows(self):
-        self._rows.sort(key=lambda row: (row.boundary, 1) if isinstance(row, Separator)
-                        else (row["number"], 0))
-        self._channels = [row for row in self._rows if not isinstance(row, Separator)]
-        self._separators = [row.boundary for row in self._rows if isinstance(row, Separator)]
+    def _replace_channels(self, channels):
+        """Place records at their numbers, retaining a legacy zero in a free row."""
+        channels = [c for c in channels if c["name"].strip() or c["source"].strip()]
+        numbers = [c["number"] for c in channels]
+        if len(numbers) != len(set(numbers)):
+            raise ValueError("channel numbers must be unique")
+        positive = [c for c in channels if c["number"] > 0]
+        maximum = max((c["number"] for c in positive), default=0)
+        if maximum > MAX_CHANNEL_ROW or (0 in numbers and maximum == MAX_CHANNEL_ROW and len(positive) == maximum):
+            raise ValueError(f"channel numbers exceed the spreadsheet limit of {MAX_CHANNEL_ROW}")
+        self._rows = [None] * maximum
+        for channel in positive:
+            index = channel["number"] - 1
+            if self._rows[index] is not None:
+                raise ValueError("channel numbers must be unique")
+            self._rows[index] = channel
+        for channel in channels:
+            channel["locked"] = False
+            channel.setdefault("active", True)
+            channel.setdefault("shuffle", False)
+            channel.setdefault("offline_count", 0)
+            channel.setdefault("shuffle_seed", str(uuid4()))
+            if channel["number"] == 0:
+                try:
+                    index = self._rows.index(None)
+                except ValueError:
+                    index = len(self._rows)
+                    self._rows.append(None)
+                self._rows[index] = channel
+        self._sync_rows()
+
+    def _sync_rows(self):
+        while self._rows and self._rows[-1] is None:
+            self._rows.pop()
+        self._channels = []
+        self._separators = []
+        for index, channel in enumerate(self._rows):
+            if channel is not None:
+                channel["number"] = index + 1
+                channel["locked"] = False
+                self._channels.append(channel)
 
     def _refresh(self):
+        self._sync_rows()
         self.table.blockSignals(True)
-        self.table.setRowCount(len(self._rows))
-        for row, entry in enumerate(self._rows):
-            if isinstance(entry, Separator):
-                values = ("", "── Separator ──", "", "", "")
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(value)
-                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
-                    self.table.setItem(row, column, item)
-                continue
-            for column, field in enumerate(FIELDS):
-                item = QTableWidgetItem(str(entry[field]))
-                font = item.font()
-                font.setItalic(entry["locked"])
-                font.setStrikeOut(not entry["active"])
-                item.setFont(font)
-                if entry["locked"]:
-                    item.setForeground(QColor("gray"))
-                    if field == "number":
-                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        self.table.setRowCount(len(self._rows) + 100)
+        for row in range(self.table.rowCount()):
+            entry = self._rows[row] if row < len(self._rows) else None
+            values = (str(row + 1), entry["name"] if entry else "", entry["source"] if entry else "")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if (column == 0 and entry is None) or row >= MAX_CHANNEL_ROW:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if entry and not entry["active"]:
+                    font = item.font()
+                    font.setStrikeOut(True)
+                    item.setFont(font)
                 self.table.setItem(row, column, item)
             item = QTableWidgetItem()
             item.setFlags((item.flags() & ~Qt.ItemFlag.ItemIsEditable) | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if entry["shuffle"] else Qt.CheckState.Unchecked)
-            if not _shuffle_available(entry):
+            item.setCheckState(Qt.CheckState.Checked if entry and entry["shuffle"] else Qt.CheckState.Unchecked)
+            if not entry or not _shuffle_available(entry):
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled & ~Qt.ItemFlag.ItemIsUserCheckable)
             self.table.setItem(row, 3, item)
-            item = QTableWidgetItem(str(entry.get("offline_count", 0)))
+            item = QTableWidgetItem(str(entry.get("offline_count", 0)) if entry else "")
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
             self.table.setItem(row, 4, item)
         self.table.blockSignals(False)
@@ -366,109 +418,118 @@ class SetupDialog(QDialog):
     def _selected_rows(self):
         return sorted(index.row() for index in self.table.selectionModel().selectedRows())
 
-    def _number_collision_choice(self, number):
-        box = QMessageBox(QMessageBox.Icon.Question, "Channel number in use",
-                          f"Channel {number} is already in use. Insert here or swap the two channels?",
-                          parent=self)
-        insert = box.addButton("Insert", QMessageBox.ButtonRole.AcceptRole)
-        swap = box.addButton("Swap", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Cancel)
-        box.exec()
-        if box.clickedButton() is insert:
-            return "insert"
-        if box.clickedButton() is swap:
-            return "swap"
-        return None
-
-    def _resolve_number_collision(self, channel, number):
-        others = [entry for entry in self._channels if entry is not channel]
-        matches = [entry for entry in others if entry["number"] == number]
-        if not matches:
-            return True
-        if len(matches) != 1 or matches[0]["locked"]:
-            QMessageBox.warning(self, "Cannot change channel number",
-                                "This number is locked or used by multiple channels.")
-            return False
-        choice = self._number_collision_choice(number)
-        if choice == "swap":
-            if any(entry["number"] == channel["number"] for entry in others):
-                QMessageBox.warning(self, "Cannot swap channels", "The original number is already in use.")
-                return False
-            matches[0]["number"] = channel["number"]
-            return True
-        if choice != "insert":
-            return False
-        by_number = {}
-        for entry in others:
-            by_number.setdefault(entry["number"], []).append(entry)
-        affected = []
-        position = number
-        while position in by_number:
-            entries = by_number[position]
-            if len(entries) != 1 or entries[0]["locked"]:
-                QMessageBox.warning(self, "Cannot insert channel",
-                                    "A locked or duplicate channel prevents insertion at this number.")
-                return False
-            affected.append(entries[0])
-            position += 1
-        for entry in reversed(affected):
-            entry["number"] += 1
-        return True
-
     def _item_changed(self, item):
-        channel = self._rows[item.row()]
-        if isinstance(channel, Separator):
+        row, column = item.row(), item.column()
+        channel = self._rows[row] if 0 <= row < len(self._rows) else None
+        if column == 0:
+            if not self._number_edit_active:
+                self._edit_channel_number(item, row, channel)
             return
-        if item.column() == 3:
-            if _shuffle_available(channel):
+        if column == 3:
+            if channel and _shuffle_available(channel):
                 channel["shuffle"] = item.checkState() == Qt.CheckState.Checked
             return
-        if item.column() >= len(FIELDS):
+        if column not in (1, 2) or row >= MAX_CHANNEL_ROW:
             return
-        field = FIELDS[item.column()]
         value = item.text().strip()
-        valid = bool(value)
-        if field == "number":
-            valid = valid and value.isascii() and value.isdecimal() and not channel["locked"]
-            if valid:
-                value = int(value)
-                if value != channel["number"] and not self._resolve_number_collision(channel, value):
-                    self.table.blockSignals(True)
-                    item.setText(str(channel["number"]))
-                    self.table.blockSignals(False)
-                    return
-        if valid:
-            if field == "source" and value != channel["source"]:
-                channel["type"] = _source_type(value)
-            channel[field] = value
-            if field == "number":
-                self._sort_refresh([self._rows[row] for row in self._selected_rows()])
-            elif field == "source":
-                selected = self._selected_rows()
-                self._refresh()
-                self._select_rows(selected)
-        else:
-            QMessageBox.warning(self, "Invalid channel", "Enter a valid number, name, or source.")
-            self.table.blockSignals(True)
-            item.setText(str(channel[field]))
-            self.table.blockSignals(False)
+        if channel is None:
+            if not value:
+                return
+            self._rows.extend([None] * (row + 1 - len(self._rows)))
+            channel = {"number": row + 1, "name": "", "source": "", "type": "url",
+                       "locked": False, "active": True, "shuffle": False,
+                       "shuffle_seed": str(uuid4()), "offline_count": 0}
+            self._rows[row] = channel
+        field = FIELDS[column]
+        channel[field] = value
+        if not channel["name"].strip() and not channel["source"].strip():
+            self._rows[row] = None
+        if field == "source" and value:
+            channel["type"] = _source_type(value)
+        selected = self._selected_rows()
+        self._refresh()
+        self._select_rows(selected)
 
-    def toggle_lock(self):
-        self._toggle_flag("locked")
+    def _edit_channel_number(self, item, row, channel):
+        """Move a populated row to an edited channel number."""
+        text = item.text().strip()
+        blocked = self.table.blockSignals(True)
+        try:
+            item.setText(str(row + 1))
+        finally:
+            self.table.blockSignals(blocked)
+        if channel is None:
+            return
+        try:
+            number = int(text)
+        except ValueError:
+            return
+        if not 1 <= number <= MAX_CHANNEL_ROW or number == row + 1:
+            return
+        target = number - 1
+        self._number_edit_active = True
+        try:
+            if target < len(self._rows) and self._rows[target] is not None:
+                prompt = QMessageBox(self)
+                prompt.setWindowTitle("Channel number occupied")
+                prompt.setText(f"Channel {number} is already occupied.")
+                insert = prompt.addButton("Insert", QMessageBox.ButtonRole.AcceptRole)
+                swap = prompt.addButton("Swap positions", QMessageBox.ButtonRole.ActionRole)
+                prompt.addButton(QMessageBox.StandardButton.Cancel)
+                prompt.exec()
+                clicked = prompt.clickedButton()
+                if clicked == insert:
+                    moved = self.spreadsheet_drop([row], target, "above" if target < row else "below")
+                elif clicked == swap:
+                    moved = self.spreadsheet_drop([row], target, "swap")
+                else:
+                    return
+                if not moved:
+                    return
+            else:
+                self._rows.extend([None] * max(0, target + 1 - len(self._rows)))
+                self._rows[target], self._rows[row] = self._rows[row], None
+                self._refresh()
+                self.table.clearSelection()
+                self._select_rows([target])
+            self.table.setCurrentCell(target, 0)
+            self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+            target_item = self.table.item(target, 0)
+            if target_item is not None:
+                self.table.scrollToItem(target_item)
+        finally:
+            self._number_edit_active = False
+
+    def insert_empty_row(self):
+        """Insert a blank before the first selected row, shifting later rows."""
+        rows = self._selected_rows()
+        if not rows or rows[0] >= MAX_CHANNEL_ROW:
+            return
+        row = rows[0]
+        if len(self._rows) >= MAX_CHANNEL_ROW:
+            QMessageBox.warning(self, "Cannot insert row",
+                                f"Insertion would move a channel beyond {MAX_CHANNEL_ROW}.")
+            return
+        if row < len(self._rows):
+            self._rows.insert(row, None)
+        self._refresh()
+        self.table.clearSelection()
+        self.table.setCurrentCell(row, 1)
+        self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+        item = self.table.item(row, 1)
+        if item is not None:
+            self.table.scrollToItem(item)
 
     def toggle_active(self):
-        self._toggle_flag("active")
-
-    def _toggle_flag(self, flag):
         rows = self._selected_rows()
-        channels = [self._rows[row] for row in rows if not isinstance(self._rows[row], Separator)]
-        if not channels:
-            return
-        value = not all(channel[flag] for channel in channels)
-        for channel in channels:
-            channel[flag] = value
-        self._refresh()
-        self._select_rows(rows)
+        channels = [channel for row in rows if row < len(self._rows)
+                    if (channel := self._rows[row]) is not None]
+        if channels:
+            value = not all(channel["active"] for channel in channels)
+            for channel in channels:
+                channel["active"] = value
+            self._refresh()
+            self._select_rows(rows)
 
     def _select_rows(self, rows):
         selection = self.table.selectionModel()
@@ -476,233 +537,8 @@ class SetupDialog(QDialog):
             selection.select(self.table.model().index(row, 0),
                              selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
 
-    def _sort_refresh(self, selected):
-        self._sort_rows()
-        self._refresh()
-        self.table.clearSelection()
-        selected_ids = {id(entry) for entry in selected}
-        self._select_rows(row for row, entry in enumerate(self._rows) if id(entry) in selected_ids)
-
-    def _adjacent_boundary(self, rows, boundaries):
-        effective = boundaries[id(rows[0])]
-        for entry in rows[1:]:
-            boundary = boundaries[id(entry)]
-            effective = max(boundary, (effective // 10 + 1) * 10)
-        return effective
-
-    def _segment_numbers(self, following, boundary, next_boundary, numbers):
-        following_ids = {id(channel) for channel in following}
-        reserved = {numbers[id(channel)] for channel in self._channels
-                    if id(channel) not in following_ids or channel["locked"]}
-        number = (boundary // 10 + 1) * 10 + 1
-        result = {}
-        for channel in following:
-            if channel["locked"]:
-                if channel["number"] < number:
-                    return None
-                number = channel["number"]
-            else:
-                while number in reserved:
-                    number += 1
-            if next_boundary is not None and number > next_boundary:
-                return None
-            result[id(channel)] = number
-            number += 1
-        return result
-
-    def _reorder_plan(self, rows, target, allow_same=False, insertion=False, new_group=False):
-        rows = sorted({row for row in rows if 0 <= row < len(self._rows)
-                       and (isinstance(self._rows[row], Separator) or not self._rows[row]["locked"])})
-        if not rows or not 0 <= target <= len(self._rows):
-            return None
-        moving = [self._rows[row] for row in rows]
-        remaining = [entry for row, entry in enumerate(self._rows) if row not in rows]
-        target -= sum(row < target for row in rows)
-        reordered = remaining[:target] + moving + remaining[target:]
-        if not allow_same and all(a is b for a, b in zip(reordered, self._rows)):
-            return None
-        channels = [entry for entry in reordered if not isinstance(entry, Separator)]
-        moving_channels = [entry for entry in moving if not isinstance(entry, Separator)]
-        remaining_channels = [entry for entry in remaining if not isinstance(entry, Separator)]
-        before = sum(not isinstance(entry, Separator) for entry in remaining[:target])
-        numbers = {id(channel): channel["number"] for channel in channels}
-        if moving_channels:
-            reserved = {channel["number"] for channel in channels if channel["locked"]}
-            reserved.update(channel["number"] for channel in remaining_channels[:before])
-            number = (remaining_channels[before]["number"] if before < len(remaining_channels)
-                      else remaining_channels[-1]["number"] + 1 if remaining_channels else 0)
-            if insertion:
-                preceding_boundaries = [entry.boundary for entry in remaining[:target]
-                                        if isinstance(entry, Separator)]
-                previous_number = remaining_channels[before - 1]["number"] if before else -1
-                number = max(previous_number, max(preceding_boundaries, default=-1)) + 1
-                if new_group and target and isinstance(remaining[target - 1], Separator):
-                    start = target - 1
-                    while start > 0 and isinstance(remaining[start - 1], Separator):
-                        start -= 1
-                    separators = remaining[start:target]
-                    effective = self._adjacent_boundary(separators, {id(s): s.boundary for s in separators})
-                    number = max(number, (effective // 10 + 1) * 10 + 1)
-            for channel in moving_channels:
-                while number in reserved:
-                    number += 1
-                numbers[id(channel)] = number
-                number += 1
-            for channel in remaining_channels[before:]:
-                if channel["locked"]:
-                    continue
-                number = max(number, channel["number"])
-                while number in reserved:
-                    number += 1
-                numbers[id(channel)] = number
-                number += 1
-        boundaries = {}
-        moving_separator_ids = {id(entry) for entry in moving if isinstance(entry, Separator)}
-        if moving_separator_ids:
-            affected_separators = set()
-            for index, entry in enumerate(reordered):
-                if not isinstance(entry, Separator):
-                    continue
-                previous = reordered[index - 1] if index else None
-                adjacent_affected = (isinstance(previous, Separator)
-                                     and id(previous) in affected_separators)
-                if id(entry) not in moving_separator_ids and not adjacent_affected:
-                    boundaries[id(entry)] = entry.boundary
-                    continue
-                affected_separators.add(id(entry))
-                if isinstance(previous, Separator):
-                    start = index - 1
-                    while start > 0 and isinstance(reordered[start - 1], Separator):
-                        start -= 1
-                    effective = self._adjacent_boundary(reordered[start:index], boundaries)
-                    boundary = (effective // 10 + 1) * 10
-                else:
-                    boundary = numbers[id(previous)] if previous is not None else 0
-                if id(entry) not in moving_separator_ids:
-                    boundary = max(boundary, entry.boundary)
-                following = []
-                next_boundary = None
-                for later in reordered[index + 1:]:
-                    if isinstance(later, Separator):
-                        if id(later) not in moving_separator_ids:
-                            next_boundary = later.boundary
-                        break
-                    following.append(later)
-                if index == 0 and following and numbers[id(following[0])] == 0:
-                    return None
-                segment = self._segment_numbers(following, boundary, next_boundary, numbers)
-                if segment is None or (next_boundary is not None and boundary > next_boundary):
-                    shifted = shift_following_groups(reordered[index + 1:], boundary, numbers,
-                                                     lambda row: isinstance(row, Separator), moving_separator_ids)
-                    if shifted is None:
-                        return None
-                    numbers.update(shifted[0])
-                    boundaries[id(entry)] = boundary
-                    boundaries.update(shifted[1])
-                    break
-                numbers.update(segment)
-                boundaries[id(entry)] = boundary
-            last_boundary = 0
-            for index, entry in enumerate(reordered):
-                if isinstance(entry, Separator):
-                    boundary = boundaries[id(entry)]
-                    if boundary < last_boundary:
-                        return None
-                    last_boundary = boundary
-                    if any(numbers[id(c)] > boundary for c in reordered[:index] if not isinstance(c, Separator)):
-                        return None
-                    if any(numbers[id(c)] <= boundary for c in reordered[index + 1:] if not isinstance(c, Separator)):
-                        return None
-            return numbers, boundaries
-        for index, entry in enumerate(reordered):
-            if not isinstance(entry, Separator):
-                continue
-            prior = [numbers[id(c)] for c in reordered[:index] if not isinstance(c, Separator)]
-            following = [numbers[id(c)] for c in reordered[index + 1:] if not isinstance(c, Separator)]
-            low = max(prior, default=0)
-            high = min(following, default=None)
-            if high is not None and low >= high:
-                return None
-            boundaries[id(entry)] = max(low, min(entry.boundary, high - 1) if high is not None else entry.boundary)
-        # Adjacent separators must retain their displayed order after sorting.
-        last = 0
-        for entry in reordered:
-            if isinstance(entry, Separator):
-                boundaries[id(entry)] = max(last, boundaries[id(entry)])
-                last = boundaries[id(entry)]
-        return numbers, boundaries
-
     def _clear_preview(self):
-        if not self._preview_active:
-            return
         self._preview_active = False
-        header = self.table.verticalHeader()
-        scroll = self.table.verticalScrollBar().value()
-        for logical in range(len(self._rows)):
-            header.moveSection(header.visualIndex(logical), logical)
-        self.table.verticalScrollBar().setValue(scroll)
-        self.table.blockSignals(True)
-        for row, entry in enumerate(self._rows):
-            item = self.table.item(row, 0)
-            assert item is not None
-            item.setText("" if isinstance(entry, Separator) else str(entry["number"]))
-            item.setForeground(QColor("gray") if not isinstance(entry, Separator) and entry["locked"]
-                               else self.table.palette().text())
-        self.table.blockSignals(False)
-
-    def _preview_reorder(self, rows, target):
-        self._clear_preview()
-        plan = self._reorder_plan(rows, target)
-        if plan is None:
-            return
-        numbers, boundaries = plan
-        self._preview_active = True
-        moving = sorted({row for row in rows if 0 <= row < len(self._rows)
-                         and (isinstance(self._rows[row], Separator) or not self._rows[row]["locked"])})
-        ordered = [row for row in range(len(self._rows)) if row not in moving]
-        position = target - sum(row < target for row in moving)
-        ordered[position:position] = moving
-        ordered.sort(key=lambda row: (boundaries[id(self._rows[row])], 1)
-                     if isinstance(self._rows[row], Separator)
-                     else (numbers[id(self._rows[row])], 0))
-        header = self.table.verticalHeader()
-        scroll = self.table.verticalScrollBar().value()
-        for visual, logical in enumerate(ordered):
-            header.moveSection(header.visualIndex(logical), visual)
-        self.table.verticalScrollBar().setValue(scroll)
-        self.table.blockSignals(True)
-        for row, entry in enumerate(self._rows):
-            if isinstance(entry, Separator):
-                continue
-            old = entry["number"]
-            number = numbers[id(entry)]
-            if number != old:
-                item = self.table.item(row, 0)
-                assert item is not None
-                item.setText(str(number))
-                item.setForeground(QColor("red"))
-        self.table.blockSignals(False)
-
-    def reorder_channels(self, rows, target, *, insertion=False):
-        self._clear_preview()
-        selected = [self._rows[row] for row in sorted(set(rows)) if 0 <= row < len(self._rows)]
-        plan = self._reorder_plan(rows, target, insertion=insertion)
-        if plan is None:
-            return False
-        numbers, boundaries = plan
-        for entry in self._rows:
-            if isinstance(entry, Separator):
-                entry.boundary = boundaries[id(entry)]
-            else:
-                entry["number"] = numbers[id(entry)]
-        moving_indices = sorted({row for row in rows if 0 <= row < len(self._rows)
-                                 and (isinstance(self._rows[row], Separator) or not self._rows[row]["locked"])})
-        moving = [self._rows[row] for row in moving_indices]
-        remaining = [entry for row, entry in enumerate(self._rows) if row not in moving_indices]
-        position = target - sum(row < target for row in moving_indices)
-        self._rows = remaining[:position] + moving + remaining[position:]
-        self._sort_refresh(selected)
-        return True
 
     def export_list(self):
         """Export the current working copy as a native JSON list."""
@@ -780,7 +616,7 @@ class SetupDialog(QDialog):
         self._list_reply = reply
         self._list_data = bytearray()
         self._list_add = add
-        self._list_target = self._selected_rows()[0] if self._selected_rows() else len(self._rows)
+        self._list_target = self._selected_rows()[0] if self._selected_rows() else max((c["number"] for c in self._channels), default=0)
         progress = QProgressDialog("Loading channel list…", "Cancel", 0, 0, self)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setAutoClose(False)
@@ -844,13 +680,17 @@ class SetupDialog(QDialog):
             return
         if add:
             if not self._add_parsed_list(parsed, target):
-                QMessageBox.warning(self, "Cannot add list", "Locked numbers or separator boundaries prevent insertion at the selected position.")
+                QMessageBox.warning(self, "Cannot add list", f"The list would exceed the spreadsheet limit of {MAX_CHANNEL_ROW} rows.")
         elif QMessageBox.question(self, "Replace list", "Replace the current channel list?",
                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                   QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            try:
+                self._replace_channels(deepcopy(parsed["channels"]))
+            except ValueError as exc:
+                QMessageBox.warning(self, "Cannot load list", str(exc))
+                return
             self._clear_preview()
-            self._rows = deepcopy(parsed["channels"]) + [Separator(value) for value in parsed["separators"]]
-            self._sort_refresh([])
+            self._refresh()
 
     @staticmethod
     def _resolve_m3u_sources(channels, base_url, text):
@@ -870,169 +710,115 @@ class SetupDialog(QDialog):
                 channel["source"] = QUrl.fromLocalFile(path).toLocalFile()
 
     def _add_parsed_list(self, parsed, target):
-        """Plan insertion on copies, committing only if the entire list fits."""
-        if not parsed["channels"] and not parsed["separators"]:
+        imported = sorted((channel for channel in deepcopy(parsed["channels"])
+                           if channel["name"].strip() or channel["source"].strip()),
+                          key=lambda channel: channel["number"])
+        if not imported:
             return True
-        old_rows, old_channels, old_separators = self._rows, self._channels, self._separators
-        self._rows = list(old_rows)
-        imported = deepcopy(parsed["channels"]) + [Separator(value) for value in parsed["separators"]]
-        for entry in imported:
-            if not isinstance(entry, Separator):
-                entry["locked"] = False
-                entry.setdefault("offline_count", 0)
-        imported.sort(key=lambda entry: (entry.boundary, 1) if isinstance(entry, Separator)
-                      else (entry["number"], 0))
-        start = len(self._rows)
-        self._rows.extend(imported)
-        self._channels = [entry for entry in self._rows if not isinstance(entry, Separator)]
-        try:
-            plan = self._reorder_plan(range(start, len(self._rows)), target, allow_same=True,
-                                      insertion=True, new_group=True)
-            if plan is None:
-                return False
-            numbers, boundaries = plan
-            expected = self._rows[:target] + imported + self._rows[target:start]
-            keys = [(boundaries[id(entry)], 1) if isinstance(entry, Separator)
-                    else (numbers[id(entry)], 0) for entry in expected]
-            channel_numbers = [numbers[id(entry)] for entry in expected if not isinstance(entry, Separator)]
-            if keys != sorted(keys) or len(channel_numbers) != len(set(channel_numbers)):
-                return False
-            for entry in self._rows:
-                if isinstance(entry, Separator):
-                    entry.boundary = boundaries[id(entry)]
-                else:
-                    entry["number"] = numbers[id(entry)]
-            result = expected
-        finally:
-            self._rows, self._channels, self._separators = old_rows, old_channels, old_separators
-        self._clear_preview()
-        self._rows = result
-        self._sort_refresh(imported)
+        target = max(0, min(target, self.table.rowCount()))
+        first = imported[0]["number"]
+        span = imported[-1]["number"] - first + 1
+        if span > MAX_CHANNEL_ROW or target + span > MAX_CHANNEL_ROW:
+            return False
+        block = [None] * span
+        for channel in imported:
+            channel["locked"] = False
+            channel.setdefault("active", True)
+            channel.setdefault("shuffle", False)
+            channel.setdefault("offline_count", 0)
+            channel.setdefault("shuffle_seed", str(uuid4()))
+            block[channel["number"] - first] = channel
+        rows = self._rows.copy()
+        rows.extend([None] * max(0, target + span - len(rows)))
+        if all(entry is None for entry in rows[target:target + span]):
+            rows[target:target + span] = block
+        else:
+            rows[target:target] = block
+        if any(entry is not None for entry in rows[MAX_CHANNEL_ROW:]):
+            return False
+        selected = [target + channel["number"] - first for channel in imported]
+        self._rows = rows
+        self._refresh()
+        self.table.clearSelection()
+        self._select_rows(selected)
         return True
 
-    def insert_channel(self):
-        rows = self._selected_rows()
-        target = rows[0] if rows else len(self._rows)
-        before_separator = target < len(self._rows) and isinstance(self._rows[target], Separator)
-        used = {channel["number"] for channel in self._channels}
-        number = max(max(used, default=0), max(self._separators, default=0)) + 1
-        channel = {"number": number, "name": "", "type": "url", "source": "",
-                   "locked": False, "active": True, "shuffle": False, "shuffle_seed": str(uuid4()),
-                                      "offline_count": 0}
-        self._rows.append(channel)
-        if target < len(self._rows) - 1:
-            if not self.reorder_channels([len(self._rows) - 1], target, insertion=before_separator):
-                self._rows.pop()
-                QMessageBox.warning(self, "Cannot insert channel", "The selected position cannot be represented with these boundaries or locks.")
-                return
+    def spreadsheet_drop(self, rows, target, action):
+        """Move selected spreadsheet rows, including any gaps between them."""
+        rows = sorted(set(rows))
+        count = self.table.rowCount()
+        if (not rows or any(row < 0 or row >= count for row in rows)
+                or target < 0 or target >= count or action not in ("above", "below", "swap")):
+            return False
+        if action == "swap" and len(rows) != 1:
+            return False
+        if target in rows:
+            return False
+        sheet = self._rows.copy()
+        sheet.extend([None] * max(0, max(target, rows[-1]) + 1 - len(sheet)))
+        if action == "swap":
+            source = rows[0]
+            sheet[source], sheet[target] = sheet[target], sheet[source]
+            selected = [target]
         else:
-            self._sort_refresh([channel])
-        row = next(row for row, entry in enumerate(self._rows) if entry is channel)
-        self.table.setCurrentCell(row, 1)
-        item = self.table.item(row, 1)
-        assert item is not None
-        self.table.editItem(item)
-
-    def insert_separator(self):
-        rows = self._selected_rows()
-        index = rows[-1] + 1 if rows else len(self._rows)
-        preceding = [entry for entry in self._rows[:index] if not isinstance(entry, Separator)]
-        boundary = preceding[-1]["number"] if preceding else 0
-        if index and isinstance(self._rows[index - 1], Separator):
-            start = index - 1
-            while start > 0 and isinstance(self._rows[start - 1], Separator):
-                start -= 1
-            prior = self._rows[start:index]
-            effective = self._adjacent_boundary(prior, {id(entry): entry.boundary for entry in prior})
-            boundary = (effective // 10 + 1) * 10
-        adjacent = []
-        cursor = index
-        effective_boundary = boundary
-        while cursor < len(self._rows) and isinstance(self._rows[cursor], Separator):
-            entry = self._rows[cursor]
-            effective_boundary = max(entry.boundary, (effective_boundary // 10 + 1) * 10)
-            adjacent.append((entry, effective_boundary))
-            cursor += 1
-        following = []
-        for entry in self._rows[cursor:]:
-            if isinstance(entry, Separator):
-                next_boundary = entry.boundary
-                break
-            following.append(entry)
-        else:
-            next_boundary = None
-        current_numbers = {id(channel): channel["number"] for channel in self._channels}
-        numbers = self._segment_numbers(following, effective_boundary, next_boundary, current_numbers)
-        if numbers is None or (next_boundary is not None and effective_boundary > next_boundary):
-            shifted = shift_following_groups(self._rows[index:], boundary, current_numbers,
-                                             lambda row: isinstance(row, Separator))
-            if shifted is None:
-                QMessageBox.warning(self, "Cannot insert separator", "Locked channel numbers prevent numbering the following groups.")
-                return
-            numbers, shifted_boundaries = shifted
-            following = [entry for entry in self._rows[index:] if not isinstance(entry, Separator)]
-            adjacent = [(entry, shifted_boundaries[id(entry)]) for entry in self._rows[index:]
-                        if isinstance(entry, Separator)]
-        selected = [self._rows[row] for row in rows]
-        for channel in following:
-            channel["number"] = numbers[id(channel)]
-        for entry, updated_boundary in adjacent:
-            entry.boundary = updated_boundary
-        self._rows.insert(index, Separator(boundary))
-        self._sort_refresh(selected)
+            moving = [sheet[row] for row in rows]
+            remaining = [entry for row, entry in enumerate(sheet) if row not in rows]
+            position = target + (action == "below") - sum(row < target + (action == "below") for row in rows)
+            sheet = remaining[:position] + moving + remaining[position:]
+            selected = range(position, position + len(moving))
+        if any(entry is not None for entry in sheet[MAX_CHANNEL_ROW:]):
+            return False
+        self._rows = sheet
+        self._refresh()
+        self.table.clearSelection()
+        self._select_rows(selected)
+        return True
 
     def renumber_channels(self):
-        selected = [self._rows[row] for row in self._selected_rows()]
-        reserved = {channel["number"] for channel in self._channels if channel["locked"]}
-        numbers = {}
-        boundaries = {}
-        number = 1
-        for entry in self._rows:
-            if isinstance(entry, Separator):
-                end = number - 1
-                boundaries[id(entry)] = end
-                number = (end // 10 + 1) * 10 + 1
-            else:
-                if entry["locked"]:
-                    if entry["number"] < number:
-                        QMessageBox.warning(self, "Cannot renumber", "Locked channel numbers prevent renumbering in order.")
-                        return
-                    number = entry["number"]
-                else:
-                    while number in reserved:
-                        number += 1
-                numbers[id(entry)] = number
-                number += 1
-        for entry in self._rows:
-            if isinstance(entry, Separator):
-                entry.boundary = boundaries[id(entry)]
-            else:
-                entry["number"] = numbers[id(entry)]
-        self._sort_refresh(selected)
+        selected = self._selected_rows()
+        if selected:
+            start, end = selected[0], selected[-1] + 1
+        else:
+            answer = QMessageBox.question(self, "Renumber channels", "Compact the entire channel list?",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            start, end = 0, len(self._rows)
+        end = min(end, len(self._rows))
+        if start >= end:
+            return
+        entries = [entry for entry in self._rows[start:end] if entry is not None]
+        self._rows[start:end] = entries + [None] * (end - start - len(entries))
+        self._refresh()
+        self.table.clearSelection()
+        self._select_rows(range(start, start + len(entries)))
 
     def delete_channel(self):
         rows = self._selected_rows()
-        if not rows:
+        occupied = [row for row in rows if row < len(self._rows) and self._rows[row] is not None]
+        empty = [row for row in rows if row < len(self._rows) and self._rows[row] is None]
+        if not occupied and not empty:
             return
-        answer = QMessageBox.question(self, "Delete rows", f"Delete {len(rows)} selected channel(s) or separator(s)?",
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                      QMessageBox.StandardButton.No)
-        if answer == QMessageBox.StandardButton.Yes:
-            for row in reversed(rows):
-                del self._rows[row]
-            self._sort_refresh([])
+        if occupied:
+            answer = QMessageBox.question(self, "Delete rows", f"Clear {len(occupied)} selected channel(s)?",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        for row in occupied:
+            self._rows[row] = None
+        for row in reversed(empty):
+            del self._rows[row]
+        selected = sorted({row - sum(removed < row for removed in empty) for row in rows})
+        self._refresh()
+        self.table.clearSelection()
+        self._select_rows(selected)
 
     def accept(self):
+        if self._sheet_error:
+            return
         self._cancel_list_load()
-        numbers = set()
-        for channel in self._channels:
-            if not channel["name"].strip() or not channel["source"].strip():
-                QMessageBox.warning(self, "Invalid channel", "Every channel needs a name and source.")
-                return
-            if channel["number"] in numbers:
-                QMessageBox.warning(self, "Invalid channels", "Channel numbers must be unique.")
-                return
-            numbers.add(channel["number"])
         result = deepcopy(self._settings)
         result.update(startup_window=self.startup_window.currentData(),
                       startup_channel=self.startup_channel.currentData(),
@@ -1040,14 +826,18 @@ class SetupDialog(QDialog):
                       borderless_windowed=self.borderless_windowed.isChecked(),
                       always_on_top=self.always_on_top.isChecked(),
                       import_shuffle=self.import_shuffle.isChecked(),
+                      auto_renumber=False,
                       auto_remove_after=self.auto_remove_after.value(),
                       offline_check_interval_days=self.offline_check_interval_days.value(),
                       aspect_ratio=self.aspect_ratio.currentData(),
                       youtube_max_height=self.youtube_max_height.currentData(),
                       banner_mode=self.banner_mode.currentData())
 
-        result["separators"] = list(self._separators)
+        result["separators"] = []
         result["channels"] = sorted(deepcopy(self._channels), key=lambda channel: channel["number"])
+        current = {id(channel): channel["number"] for channel in self._channels}
+        result["_channel_number_map"] = {number: current.get(id(channel))
+                                         for number, channel in self._original_channels.items()}
         self._result_settings = result
         super().accept()
 

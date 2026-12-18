@@ -4,17 +4,18 @@ import os
 from uuid import uuid4
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QMessageBox, QTableWidget
 
 
 class ChannelTable(QTableWidget):
-    """Move selected unlocked rows without using Qt's cell-level drop behavior."""
+    """Delegate spreadsheet row drops without Qt's cell-level move behavior."""
 
     def __init__(self, rows, columns, owner):
         super().__init__(rows, columns, owner)
         self.owner = owner
         self._drag_rows = None
-        self._preview_target = None
+        self._drop_preview = None
 
     def startDrag(self, supported_actions):
         # The custom drop already moves rows; the base implementation can remove them again.
@@ -28,31 +29,47 @@ class ChannelTable(QTableWidget):
             try:
                 drag.exec(Qt.DropAction.MoveAction)
             finally:
-                self.owner._clear_preview()
                 self._drag_rows = None
-                self._preview_target = None
+                self._set_drop_preview(None)
 
-    def _drop_target(self, event):
-        from setup_ui.dialog import Separator
+    def _set_drop_preview(self, preview):
+        if preview != self._drop_preview:
+            self._drop_preview = preview
+            self.viewport().update()
 
-        index = self.indexAt(event.position().toPoint())
-        header = self.verticalHeader()
-        rows = self._drag_rows if self._drag_rows is not None else self.owner._selected_rows()
-        moving = {row for row in rows if 0 <= row < len(self.owner._rows)
-                  and (isinstance(self.owner._rows[row], Separator) or not self.owner._rows[row]["locked"])}
-        if index.isValid():
-            if index.row() in moving and self._preview_target is not None:
-                return self._preview_target
-            target = header.visualIndex(index.row())
-            if event.position().y() > self.visualRect(index).center().y():
-                target += 1
+    def _drop_target(self, rows, position):
+        index = self.indexAt(position)
+        if not rows or not index.isValid() or index.row() in rows:
+            return None
+        rect = self.visualRect(index)
+        offset = position.y() - rect.top()
+        if len(rows) == 1:
+            action = "above" if offset * 3 < rect.height() else "below" if offset * 3 >= rect.height() * 2 else "swap"
         else:
-            target = 0 if event.position().y() < 0 else self.rowCount()
-        for visual in range(target, self.rowCount()):
-            logical = header.logicalIndex(visual)
-            if logical not in moving:
-                return logical
-        return self.rowCount()
+            action = "above" if offset * 2 < rect.height() else "below"
+        return index.row(), action
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_preview is None:
+            return
+        row, action = self._drop_preview
+        rect = self.visualRect(self.model().index(row, 0))
+        rect.setLeft(0)
+        rect.setRight(self.viewport().width() - 1)
+        painter = QPainter(self.viewport())
+        color = self.palette().highlight().color()
+        if action == "swap":
+            fill = QColor(color)
+            fill.setAlpha(70)
+            painter.fillRect(rect, fill)
+            painter.setPen(QPen(color, 2))
+            painter.drawRect(rect.adjusted(1, 1, -1, -1))
+        else:
+            painter.setPen(QPen(color, 3))
+            y = rect.top() + 1 if action == "above" else rect.bottom() - 1
+            painter.drawLine(rect.left(), y, rect.right(), y)
+        painter.end()
 
     @staticmethod
     def _folders(event):
@@ -79,7 +96,8 @@ class ChannelTable(QTableWidget):
 
     def dragEnterEvent(self, event):
         if event.source() is self:
-            super().dragEnterEvent(event)
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
         elif self._folders(event) is not None:
             self._accept_copy(event)
         else:
@@ -87,6 +105,7 @@ class ChannelTable(QTableWidget):
 
     def dragMoveEvent(self, event):
         if event.source() is not self:
+            self._set_drop_preview(None)
             self.owner._clear_preview()
             if self._folders(event) is not None:
                 self._accept_copy(event)
@@ -94,20 +113,17 @@ class ChannelTable(QTableWidget):
                 event.ignore()
             return
         rows = self._drag_rows if self._drag_rows is not None else self.owner._selected_rows()
-        target = self._drop_target(event)
-        self.owner._preview_reorder(rows, target)
-        self._preview_target = target
-        super().dragMoveEvent(event)
-        # Qt's cell-level drop rules can reject the selected rows now under the
-        # pointer after the header moves; our row-level plan is authoritative.
-        if self.owner._preview_active:
-            event.acceptProposedAction()
+        target = self._drop_target(rows, event.position().toPoint())
+        self._set_drop_preview(target)
+        if target is not None:
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
         else:
             event.ignore()
 
     def dragLeaveEvent(self, event):
+        self._set_drop_preview(None)
         self.owner._clear_preview()
-        self._preview_target = None
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
@@ -119,7 +135,7 @@ class ChannelTable(QTableWidget):
                 return
             index = self.indexAt(event.position().toPoint())
             if index.isValid():
-                target = index.row() + (event.position().y() > self.visualRect(index).center().y())
+                target = index.row()
             else:
                 target = 0 if event.position().y() < 0 else self.rowCount()
             channels = [{"number": number, "name": os.path.basename(os.path.normpath(path)).strip() or path,
@@ -132,16 +148,15 @@ class ChannelTable(QTableWidget):
                 event.ignore()
                 QMessageBox.warning(
                     self.owner, "Cannot add folders",
-                    "Locked numbers or separator boundaries prevent insertion at this position. "
-                    "Try another drop position or adjust the locks or separators.",
+                    "The folders cannot be added at this position without exceeding the channel row limit.",
                 )
             return
-        target = self._drop_target(event)
-        self.owner._clear_preview()
-        self._preview_target = None
         rows = self._drag_rows if self._drag_rows is not None else self.owner._selected_rows()
-        if self.owner.reorder_channels(rows, target):
-            event.acceptProposedAction()
+        target = self._drop_target(rows, event.position().toPoint())
+        self._set_drop_preview(None)
+        if target is not None and self.owner.spreadsheet_drop(rows, *target) is not False:
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
         else:
             event.ignore()
 

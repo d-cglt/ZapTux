@@ -43,7 +43,7 @@ class ShuffleSetupTests(unittest.TestCase):
         self.assertTrue(dialog._channels[1]['shuffle'])
         table_item(dialog, 1, 2).setText('https://youtube.com/playlist?list=x')
         self.assertEqual(table_item(dialog, 1, 3).checkState(), Qt.CheckState.Checked)
-        table_item(dialog, 1, 0).setText('20')
+        self.assertTrue(dialog.spreadsheet_drop([1], 19, 'swap'))
         dialog.accept()
         result = dialog.result_settings()
         assert result is not None

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.2 beta candidate — not yet released
+
+- Race direct mpv and an optional isolated Streamlink candidate for direct YouTube `/live` URLs only, preserving the previous channel during loading where possible. Retry up to five rounds; handoff errors are terminal. The source launcher can detect a local Streamlink stage; see [README.md](README.md) for dependencies and limitations. Real desktop playback remains unverified.
+- A local 0.0.2 AppImage passed host package checks but is not released. Clean-system compatibility, desktop playback and artifact-specific dependency, source and licensing review remain open; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+
+- Select channels with numeric keys and see the entered number in the banner; selection occurs after a one-second pause. F2 chooses a random channel. Application volume is remembered between sessions.
+
+- Replace the channel editor with numbered spreadsheet rows, explicit gaps, drag-and-drop insert or swap, and selected-range or whole-list renumbering. Edit a channel number to move it to a free row or choose insertion or swapping at an occupied row. Insert an empty row to shift later channels down, or delete an empty row to shift them back up.
+- Skip unfinished channels without a source during playback; preserve the selected channel when rows move. Saving Setup removes legacy separators and locks.
+
 ## 0.0.1
 
 The first ZapTux release lets you build your own virtual TV lineup on Linux.

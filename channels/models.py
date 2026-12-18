@@ -36,8 +36,8 @@ class Channel:
             raise ValidationError("channel number must be a non-negative integer")
         for field in ("name", "source"):
             value = getattr(self, field)
-            if not isinstance(value, str) or not value.strip():
-                raise ValidationError(f"channel {field} must be a non-empty string")
+            if not isinstance(value, str):
+                raise ValidationError(f"channel {field} must be a string")
         if not isinstance(self.type, str) or self.type not in {"url", "file", "playlist", "directory"}:
             raise ValidationError("unsupported channel type")
         for field in ("locked", "active", "shuffle"):
@@ -77,6 +77,8 @@ class Settings:
     offline_check_interval_days: int = 0
     banner_mode: str = "auto"
     youtube_max_height: int = 0
+    auto_renumber: bool = False
+    volume: int = 100
 
     def __post_init__(self):
         if type(self.fullscreen) is not bool:
@@ -106,9 +108,11 @@ class Settings:
             raise ValidationError("auto_remove_after must be a non-negative 32-bit integer")
         if type(self.youtube_max_height) is not int or self.youtube_max_height not in (0, 144, 240, 360, 480, 720, 1080, 1440, 2160):
             raise ValidationError("youtube_max_height must be 0, 144, 240, 360, 480, 720, 1080, 1440, or 2160")
+        if type(self.volume) is not int or not 0 <= self.volume <= 100:
+            raise ValidationError("volume must be an integer from 0 to 100")
         if type(self.offline_check_interval_days) is not int or not 0 <= self.offline_check_interval_days <= 2147483647:
             raise ValidationError("offline_check_interval_days must be a non-negative 32-bit integer")
-        for field in ("always_on_top", "import_shuffle", "borderless_windowed"):
+        for field in ("always_on_top", "import_shuffle", "borderless_windowed", "auto_renumber"):
             if type(getattr(self, field)) is not bool:
                 raise ValidationError(f"{field} must be a boolean")
         geometry = self.borderless_geometry
@@ -127,7 +131,7 @@ class Settings:
         required = {"fullscreen", "last_channel", "channels"}
         optional = {"separators", "startup_window", "startup_channel", "startup_channel_number",
                     "always_on_top", "import_shuffle", "aspect_ratio", "borderless_windowed", "borderless_geometry",
-                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height"}
+                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume"}
         if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional:
             raise ValidationError("settings must contain fullscreen, last_channel and channels, with only known optional fields")
         if not isinstance(data["channels"], list):

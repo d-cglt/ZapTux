@@ -1,4 +1,4 @@
-ZapTux 0.0.1 beta: local x86_64 AppImage
+ZapTux 0.0.2 beta: local x86_64 AppImage
 ========================================
 
 This is a host-derived build recipe, not a reproducible-bytes or distribution-
@@ -13,9 +13,30 @@ AppImage runtime is an explicit input; obtain and verify it independently.
 Only run this recipe against trusted binaries: ldd can execute code on some
 systems. The builder does not download, install, or publish anything.
 
-  python3 packaging/build-appimage.py --runtime /path/to/type-2-runtime-x86_64
-  ./build/ZapTux-0.0.1-beta-x86_64.AppImage --appimage-extract-and-run --package-check
-  ./build/ZapTux-0.0.1-beta-x86_64.AppImage
+  python3 -m pip install --target /path/to/empty-streamlink-stage 'streamlink==8.6.3'
+  python3 packaging/build-appimage.py --streamlink-site /path/to/empty-streamlink-stage --runtime /path/to/type-2-runtime-x86_64
+  ./build/ZapTux-0.0.2-beta-x86_64.AppImage --appimage-extract-and-run --package-check
+  ./build/ZapTux-0.0.2-beta-x86_64.AppImage
+
+Use the same Python interpreter for pip and the builder. Start with a new empty
+stage and install no extras: pip resolves Streamlink's required transitive dependencies
+for that interpreter and platform. Review and retain exact wheel/source artifacts,
+hashes, versions, licenses and build inputs for every staged distribution before
+release; the command above contacts the configured package index and does not pin
+transitive versions. Prefer a reviewed, hash-locked offline wheelhouse for release.
+The builder does not install or update packages. It checks for exactly Streamlink
+8.6.3 and runs its CLI with host site-packages disabled, but this is not a full
+dependency or license audit. It copies the stage including dist-info and license
+files, except pip's bin scripts and bytecode caches. Do not stage unrelated packages.
+Native wheels must match the builder's interpreter and target architecture; ELF
+scanning includes their native extensions. Imported libraries and plugins loaded
+only on demand may still be missing. --package-check runs the packaged CLI version
+without network; it does not test extraction or playback.
+
+AppRun puts usr/bin first on PATH; usr/bin/streamlink invokes the bundled Python
+with a private Streamlink site directory and forwards all arguments. It is available
+to app child processes inheriting that environment. Direct YouTube live channels
+can race this producer against the mpv/yt-dlp path. The wrapper depends on AppRun's PYTHONHOME and library path.
 
 --output selects another output path. The experimental --ffmpeg-prefix option
 uses a staged FFmpeg 9 installation with seven shared-library SONAMEs in lib/
@@ -41,7 +62,7 @@ configuration and version; bundling Node alone does not guarantee YouTube works.
 
 The app bundles Python (excluding unused Tkinter, Readline, GDBM adapters,
 sampling-profiler and build files), selected Qt plugins and Python packages,
-yt-dlp and mpv. It keeps the QtCore, QtGui, QtNetwork and QtWidgets bindings;
+yt-dlp, Streamlink and mpv. It keeps the QtCore, QtGui, QtNetwork and QtWidgets bindings;
 QtAsyncio, the deployment scripts and unused extension modules and stubs are
 excluded. Native Qt dependencies of retained plugins are kept. The dependency
 scan fails if a retained binary would pull in Qt HttpServer, Readline or GDBM.

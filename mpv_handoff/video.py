@@ -13,6 +13,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -21,9 +22,11 @@ from PySide6.QtWidgets import QWidget
 if __package__:
     from .diagnostics import EXTRACTOR_CLASSES
     from .frame_config import DEFAULT_FRAME_SIZE, frame_dimensions
+    from .live_race import LiveRace
 else:
     from diagnostics import EXTRACTOR_CLASSES
     from frame_config import DEFAULT_FRAME_SIZE, frame_dimensions
+    from live_race import LiveRace
 
 log = logging.getLogger('zaptux.audio')
 
@@ -36,7 +39,7 @@ def validate_youtube_max_height(value):
 
 
 class Player:
-    def __init__(self, source, audio, frame_size=DEFAULT_FRAME_SIZE, *, start_offset: object = 0, loop=False, volume=100, youtube_max_height: object = 0):
+    def __init__(self, source, audio, frame_size=DEFAULT_FRAME_SIZE, *, start_offset: object = 0, loop=False, volume=100, youtube_max_height: object = 0, transport: object = 'direct'):
         self.width, self.height = frame_dimensions(frame_size)
         size = self.width * self.height * 4
         if isinstance(start_offset, bool) or not isinstance(start_offset, (int, float)) or not math.isfinite(start_offset) or start_offset < 0:
@@ -44,11 +47,17 @@ class Player:
         if not isinstance(loop, bool):
             raise TypeError('loop must be a bool')
         validate_youtube_max_height(youtube_max_height)
+        if transport not in ('direct', 'streamlink'):
+            raise ValueError('invalid player transport')
+        if transport == 'streamlink' and (start_offset or loop):
+            raise ValueError('Streamlink transport does not support seeking or looping')
         startup = {'source': os.fsdecode(os.fspath(source)), 'audio': audio,
                    'frame_size': (self.width, self.height), 'start_offset': start_offset,
                    'loop': loop, 'volume': volume}
         if youtube_max_height:
             startup['youtube_max_height'] = youtube_max_height
+        if transport != 'direct':
+            startup['transport'] = transport
         packet = json.dumps(startup).encode()
         if len(packet) > MAX_START_PACKET:
             raise ValueError('source and audio settings exceed the IPC size limit')
@@ -118,22 +127,55 @@ class Player:
             pass
         self.kill_at = time.monotonic() + 0.3
 
-    def reap(self):
-        if self.process.poll() is None and self.kill_at is not None and time.monotonic() >= self.kill_at:
-            log.info('worker kill requested pid=%s reason=retirement_deadline', self.process.pid,
-                     extra={'worker_pid': self.process.pid, 'reason': 'retirement_deadline'})
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.kill_at = None
-        if self.process.poll() is None:
+    def exited(self):
+        """Observe exit without releasing the worker's process-group identity."""
+        if getattr(self, '_ownership_lost', False):
+            return True
+        if self.process.returncode is not None:
+            self._ownership_lost = True
+            log.error('worker ownership lost pid=%s; group cleanup cannot be verified', self.process.pid)
+            return True
+        try:
+            event = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            self._ownership_lost = True
+            log.error('worker ownership lost pid=%s; group cleanup cannot be verified', self.process.pid)
+            return True
+        if event is not None:
+            self.exit_code = event.si_status if event.si_code == os.CLD_EXITED else -event.si_status
+            return True
+        return False
+
+    def kill_group(self):
+        """Signal only while this Player still owns the unreaped group leader."""
+        self.exited()
+        if getattr(self, '_ownership_lost', False):
             return False
-        # Kill any descendants that outlived their leader, too.
         try:
             os.killpg(self.process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError:
+            log.exception('worker group kill failed pid=%s', self.process.pid)
+            return False
+        return True
+
+    def reap(self):
+        exited = self.exited()
+        if getattr(self, '_ownership_lost', False):
+            return False
+        if not exited and self.kill_at is not None and time.monotonic() >= self.kill_at:
+            log.info('worker kill requested pid=%s reason=retirement_deadline', self.process.pid,
+                     extra={'worker_pid': self.process.pid, 'reason': 'retirement_deadline'})
+            if self.kill_group():
+                self.kill_at = None
+        if not exited:
+            return False
+        # Keep the leader unreaped until its group has been signaled.
+        if not self.kill_group():
+            return False
+        if self.process.poll() is None:
+            return False
         log.info('worker exited pid=%s returncode=%s', self.process.pid, self.process.returncode,
                  extra={'worker_pid': self.process.pid, 'returncode': self.process.returncode})
         self.resources.close()
@@ -163,6 +205,13 @@ class VideoWidget(QWidget):
         self.restore_player = None
         self.generation = 0
         self.waiting = None
+        self.race = None
+        self.race_players = {}
+        self.race_started = set()
+        self.race_frames = set()
+        self.race_options: tuple[str, float, tuple[int, int], int] | None = None
+        self.race_deadline = None
+        self.race_failure: tuple[str, Any, str] | None = None
         self.deadline = 0
         self.started_at = None
         self.phase = None
@@ -207,6 +256,153 @@ class VideoWidget(QWidget):
         return self.generation
 
 
+    def load_live_race(self, path, timeout=60.0, *, youtube_max_height=0, frame_size=None):
+        """Race direct and Streamlink loads without interrupting the current player."""
+        if self.closed:
+            raise RuntimeError('widget is shut down')
+        if self.max_processes < 3:
+            raise ValueError('live race requires max_processes >= 3')
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('timeout must be finite and positive')
+        validate_youtube_max_height(youtube_max_height)
+        size = frame_dimensions(self.frame_size if frame_size is None else frame_size)
+        path = os.fsdecode(os.fspath(path))
+        generation = self.generation
+        cancelled = self._cancel_pending('superseded')
+        if self.closed or self.generation != generation + int(cancelled):
+            return generation
+        self.extractor_hint = self._pending_extractor_hint = None
+        self.generation += 1
+        generation = self.generation
+        self.started_at = time.monotonic()
+        self.race = LiveRace()
+        self.race_players = {}
+        self.race_started = set()
+        self.race_frames = set()
+        self.race_options = (path, timeout, size, youtube_max_height)
+        self.race_deadline = self.started_at + timeout
+        self.race_failure = None
+        self.preserve_current_on_failure = True
+        self.phase = 'race'
+        self._status('loading')
+        return generation
+
+    def _clear_race(self, reason):
+        if self.race is not None:
+            self.race.cancel()
+        for player, _ in list(self.race_players.values()):
+            self._retire(player, reason, role='candidate')
+        self.race_players.clear()
+        self.race = None
+        self.race_started.clear()
+        self.race_frames.clear()
+        self.race_options = None
+        self.race_deadline = None
+        self.race_failure = None
+
+    def _race_fail(self, name, attempt, now, state, detail, category, player=None, event=None):
+        if self.race is None or not self.race.fail(attempt, now):
+            return
+        self._diagnose_failure(category, player=player, event=event)
+        self.race_failure = (state, detail, category)
+        self.race_frames.discard(name)
+        entry = self.race_players.pop(name, None)
+        if entry:
+            self._retire(entry[0], category, role='candidate')
+
+    def _tick_race(self):
+        race = self.race
+        race_options = self.race_options
+        if race is None or race_options is None:
+            return
+        now = time.monotonic()
+        if race.state == 'waiting' and race.advance(now):
+            self.race_started.clear()
+            self.race_deadline = now + race_options[1]
+        if race.state == 'active' and self.race_deadline is not None and now >= self.race_deadline:
+            for name in race.CANDIDATES:
+                if name in self.race_players:
+                    player, attempt = self.race_players[name]
+                elif name not in self.race_started:
+                    player, attempt = None, race.start(name)
+                    self.race_started.add(name)
+                else:
+                    continue
+                self._race_fail(name, attempt, now, 'timeout', None, 'timeout', player)
+        if race.state == 'active' and not self.restore_after and not self.restore_player:
+            path, _, size, height = race_options
+            for name in race.CANDIDATES:
+                if name in self.race_started:
+                    continue
+                if len(self.retired) + bool(self.current) + bool(self.pending) + len(self.race_players) >= self.max_processes:
+                    break
+                attempt = race.start(name)
+                self.race_started.add(name)
+                try:
+                    options: dict[str, Any] = {'youtube_max_height': height} if height else {}
+                    if name != 'direct':
+                        options['transport'] = name
+                    player = Player(path, self.audio, size, volume=self.volume, **options)
+                    self.race_players[name] = (player, attempt)
+                except Exception as exc:  # noqa: BLE001 - either startup may fail independently
+                    self._race_fail(name, attempt, now, 'error', str(exc), 'startup_failure')
+
+        for name, (player, attempt) in list(self.race_players.items()):
+            if self.race is not race or race.state != 'active':
+                break
+            try:
+                for event in player.events():
+                    kind = event['kind']
+                    if kind == 'loaded':
+                        player.loaded = True
+                        player.audio_codec = event.get('audio_codec')
+                        player.mute = event.get('mute')
+                        player.volume = event.get('volume')
+                        if player.mute != 'yes':
+                            self._race_fail(name, attempt, now, 'error', 'incoming player did not start muted', 'worker_error', player, event)
+                            break
+                    elif kind == 'frame' and player.loaded:
+                        self.race_frames.add(name)
+                    elif kind == 'extractor_diagnostic':
+                        classification = event.get('classification')
+                        if isinstance(classification, str) and classification in EXTRACTOR_CLASSES:
+                            log.warning('extractor diagnostic classification=%s role=candidate transport=%s generation=%d',
+                                        classification, name, self.generation,
+                                        extra={'extractor_class': classification, 'role': 'candidate',
+                                               'transport': name, 'generation': self.generation,
+                                               'worker_pid': player.process.pid})
+                    elif kind == 'error':
+                        self._race_fail(name, attempt, now, 'error', event.get('detail'), 'worker_error', player, event)
+                        break
+                    elif kind == 'volume_ack':
+                        player.volume = event.get('volume')
+                        player.volume_inflight = False
+                if name not in self.race_players:
+                    continue
+                self._flush_volume(player)
+                if name in self.race_frames:
+                    image = player.frame()
+                    if image is not None:
+                        self.race_frames.discard(name)
+                        player.has_frame = True
+                        if race.ready(attempt):
+                            self.race_players.pop(name)
+                            timeout = race_options[1]
+                            self._clear_race('race_lost')
+                            self.pending = player
+                            self.phase = 'loading'
+                            self.deadline = time.monotonic() + timeout
+                            return
+                if player.exited() is True:
+                    self._race_fail(name, attempt, now, 'error', 'player exited', 'worker_exit', player)
+            except (OSError, ValueError, KeyError) as exc:
+                self._race_fail(name, attempt, now, 'error', str(exc), 'worker_communication', player)
+
+        if race.state == 'exhausted' and self.race_failure is not None:
+            state, detail, category = self.race_failure
+            self._clear_race(category)
+            self._fail(state, detail, category=category)
+
     def set_volume(self, value):
         """Set the desired per-player volume (integer 0..100) on the GUI thread."""
         if isinstance(value, bool) or not isinstance(value, int):
@@ -249,10 +445,7 @@ class VideoWidget(QWidget):
             if self.phase == 'unmuting' and self.pending:
                 # The unmute may already have taken effect. Never restore the old
                 # audio until that process is dead, even if its ack is delayed.
-                try:
-                    os.killpg(self.pending.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                self.pending.kill_group()
                 self.restore_after = (self.pending, self.current)
             else:
                 self._unmute_old(self.current)
@@ -285,6 +478,7 @@ class VideoWidget(QWidget):
                  extra={'reason': reason, 'phase': self.phase, 'generation': self.generation,
                         'waiting': self.waiting is not None})
         self._restore_old()
+        self._clear_race(reason)
         self._retire(self.pending, reason)
         self.pending = None
         self.waiting = None
@@ -304,12 +498,10 @@ class VideoWidget(QWidget):
                  extra={'reason': reason, 'phase': self.phase or 'playing',
                         'generation': self.generation, 'waiting': self.waiting is not None})
         if self.phase == 'unmuting' and self.pending:
-            try:
-                os.killpg(self.pending.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            self.pending.kill_group()
         self.restore_after = None
         self.restore_player = None
+        self._clear_race(reason)
         self._retire(self.pending, reason)
         self._retire(self.current, reason)
         self.pending = self.current = None
@@ -324,7 +516,7 @@ class VideoWidget(QWidget):
             phase = ('waiting_capacity' if len(self.retired) + bool(self.current) >= self.max_processes
                      else 'waiting_restore' if self.restore_after or self.restore_player else 'loading')
         duration = max(0.0, time.monotonic() - self.started_at) if self.started_at is not None else 0.0
-        active = len(self.retired) + bool(self.current) + bool(self.pending)
+        active = len(self.retired) + bool(self.current) + bool(self.pending) + len(self.race_players)
         event = event if isinstance(event, dict) else {}
         # Only fixed labels and bounded integer fields from the worker enter logs.
         kind = event.get('error_kind')
@@ -335,9 +527,12 @@ class VideoWidget(QWidget):
         error = number(event.get('mpv_error')) if kind else None
         event_id = number(event.get('mpv_event_id')) if kind == 'async' else None
         request = number(event.get('request')) if kind == 'async' else None
-        returncode = player.process.poll() if player is not None else None
+        returncode = getattr(player, 'exit_code', None) if player is not None else None
         returncode = number(returncode)
-        role = 'pending' if player is self.pending else 'current' if player is self.current else None
+        role = ('pending' if player is not None and player is self.pending
+                else 'current' if player is not None and player is self.current
+                else 'candidate' if player is not None and any(player is entry[0] for entry in self.race_players.values())
+                else None)
         log.warning('player failure category=%s phase=%s duration_seconds=%.3f capacity=%d/%d role=%s error_kind=%s mpv_reason=%s mpv_error=%s mpv_event_id=%s request=%s returncode=%s',
                     category, phase, duration, active, self.max_processes, role, kind, reason, error, event_id, request, returncode,
                     extra={'category': category, 'phase': phase, 'duration_seconds': duration,
@@ -377,7 +572,7 @@ class VideoWidget(QWidget):
                 self.timer.stop()
                 self.shutdown_finished.emit()
             return
-        if self.phase and time.monotonic() >= self.deadline:
+        if self.phase and self.phase != 'race' and time.monotonic() >= self.deadline:
             self._fail('timeout', category='timeout')
         if self.restore_player is not None and self.restore_player is not self.current:
             self.restore_player = None
@@ -390,6 +585,8 @@ class VideoWidget(QWidget):
 
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 self._fail('error', str(exc), category='startup_failure')
+        if self.phase == 'race':
+            self._tick_race()
         for player in (self.current, self.pending):
             if not player or (player is not self.current and player is not self.pending):
                 continue
@@ -465,7 +662,7 @@ class VideoWidget(QWidget):
                         if player is self.current:
                             self.frame_changed.emit(image)
                             self.update()
-                if player.process.poll() is not None and not player.retiring:
+                if not player.retiring and player.exited() is True:
                     if player is self.pending:
                         self._fail('error', 'player exited', category='worker_exit', player=player)
                     elif player is self.current:

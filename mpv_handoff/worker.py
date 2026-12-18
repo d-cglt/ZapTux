@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mpv_handoff.diagnostics import classify_extractor_log
 from mpv_handoff.frame_config import frame_dimensions
+from mpv_handoff.streamlink_producer import Producer
 from prototype.mpv_binding import (
     EndFile,
     Event,
@@ -158,6 +159,7 @@ def run(fd, frame_fd):
     loop = startup.get('loop', False)
     volume = startup.get('volume', 100)
     youtube_max_height = startup.get('youtube_max_height', 0)
+    transport = startup.get('transport', 'direct')
     width, height = frame_dimensions(startup['frame_size'])
     frame_bytes = width * height * 4
     if not isinstance(source, str) or not isinstance(audio, str):
@@ -168,6 +170,7 @@ def run(fd, frame_fd):
         raise ValueError('frame storage size does not match dimensions')
     shared = mmap.mmap(frame_fd, frame_bytes)
     core = None
+    producer = None
     ready = threading.Event()
     changed = threading.Event()
     stopping = threading.Event()
@@ -222,6 +225,10 @@ def run(fd, frame_fd):
     thread = None
     try:
         validate_youtube_max_height(youtube_max_height)
+        if transport not in ('direct', 'streamlink'):
+            raise ValueError('invalid player transport')
+        if transport == 'streamlink' and (start_offset or loop):
+            raise ValueError('Streamlink transport does not support seeking or looping')
         options = {'youtube_max_height': youtube_max_height} if youtube_max_height else {}
         core = Core(audio, start_offset, loop, volume, **options)
         thread = threading.Thread(target=render, args=(core,), name='mpv-render')
@@ -229,6 +236,9 @@ def run(fd, frame_fd):
         ready.wait()
         if failures:
             raise MpvError(failures[0])
+        if transport == 'streamlink':
+            producer = Producer.start(source, max_height=youtube_max_height, worker_owned=True)
+            source = f'fd://{producer.stream.fileno()}'
         core.load(source, 1)
         volume_reply = None
         extractor_classes = set()
@@ -301,12 +311,19 @@ def run(fd, frame_fd):
         except OSError:
             pass
     finally:
+        if producer:
+            # Keep the pipe descriptor open for libmpv, but stop its writer first.
+            # If it cannot be reaped, remain alive for the GUI's group escalation.
+            while not producer.stop_worker(timeout=0.1):
+                pass
         stopping.set()
         changed.set()
         if thread:
             thread.join()
         if core and core.handle:
             core._destroy(core.handle)
+        if producer:
+            producer.stream.close()
         shared.close()
         sock.close()
 

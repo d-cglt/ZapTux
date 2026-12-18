@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 from channels import Channel, ConfigError, ConfigStore, Settings, ValidationError
@@ -10,8 +11,8 @@ from channels import Channel, ConfigError, ConfigStore, Settings, ValidationErro
 class ChannelTests(unittest.TestCase):
     def test_validation(self):
         for values in [(-1, 'a', 'url', 'x'), (True, 'a', 'url', 'x'),
-                       (1, ' ', 'url', 'x'), (1, 'a', 'other', 'x'),
-                       (1, 'a', 'file', '')]:
+                       (1, None, 'url', 'x'), (1, 'a', 'other', 'x'),
+                       (1, 'a', 'file', None)]:
             with self.subTest(values=values), self.assertRaises(ValidationError):
                 Channel(*values)
         for kind in ('url', 'file', 'playlist', 'directory'):
@@ -23,6 +24,14 @@ class ChannelTests(unittest.TestCase):
             Settings(last_channel=True)
         with self.assertRaises(ValidationError):
             Settings(fullscreen=json.loads('1'))
+
+    def test_unfinished_rows_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'config.json')
+            settings = Settings(False, 0, (Channel(0, '', 'file', ''),
+                                           Channel(1, '  ', 'url', '  ')))
+            store.save(settings)
+            self.assertEqual(store.load(), settings)
 
     def test_round_trip_and_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -40,7 +49,7 @@ class ChannelTests(unittest.TestCase):
         defaults = {'startup_window': 'last', 'startup_channel': 'last',
                     'startup_channel_number': 1, 'always_on_top': False,
                     'import_shuffle': False, 'aspect_ratio': '16:9', 'borderless_windowed': False,
-                    'banner_mode': 'auto', 'youtube_max_height': 0}
+                    'banner_mode': 'auto', 'youtube_max_height': 0, 'auto_renumber': False}
         positional = Settings(False, 2, (), (3,))
         self.assertEqual(Settings.from_dict(legacy), positional)
         self.assertEqual(Settings(False, 2, (), (3,), 'fullscreen', 'channel', 7, True, True, '4:3'),
@@ -50,7 +59,7 @@ class ChannelTests(unittest.TestCase):
         options = {'startup_window': 'fullscreen', 'startup_channel': 'channel',
                    'startup_channel_number': 7, 'always_on_top': True,
                    'import_shuffle': True, 'aspect_ratio': '4:3', 'borderless_windowed': True,
-                   'banner_mode': 'always', 'youtube_max_height': 720}
+                   'banner_mode': 'always', 'youtube_max_height': 720, 'auto_renumber': True}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
             path.write_text(json.dumps(legacy))
@@ -62,6 +71,38 @@ class ChannelTests(unittest.TestCase):
             serialized = json.loads(path.read_text())
             for field, value in options.items():
                 self.assertEqual(serialized[field], value)
+
+    def test_volume_legacy_default_and_round_trip(self):
+        legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
+        self.assertEqual(Settings().volume, 100)
+        self.assertEqual(Settings.from_dict(legacy).volume, 100)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text(json.dumps(legacy))
+            store = ConfigStore(path)
+            self.assertEqual(store.load().volume, 100)
+            for volume in (0, 37, 100):
+                with self.subTest(volume=volume):
+                    store.save(Settings(volume=volume))
+                    self.assertEqual(json.loads(path.read_text())['volume'], volume)
+                    self.assertEqual(ConfigStore(path).load().volume, volume)
+
+    def test_volume_invalid_is_rejected_without_overwriting(self):
+        legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            store = ConfigStore(path)
+            for volume in (-1, 101, True, False, 37.0, '37', None, []):
+                with self.subTest(volume=volume):
+                    with self.assertRaises(ValidationError):
+                        Settings(volume=cast(Any, volume))
+                    path.write_text(json.dumps(legacy | {'volume': volume}))
+                    original = path.read_bytes()
+                    with self.assertRaises(ConfigError):
+                        store.load()
+                    with self.assertRaises(ConfigError):
+                        store.save(Settings())
+                    self.assertEqual(path.read_bytes(), original)
 
     def test_youtube_max_height_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -95,14 +136,14 @@ class ChannelTests(unittest.TestCase):
         valid = {'startup_window': ('last', 'fullscreen', 'windowed'),
                  'startup_channel': ('last', 'channel'),
                  'startup_channel_number': (0, 1, 2147483647),
-                 'always_on_top': (False, True), 'import_shuffle': (False, True),
+                 'always_on_top': (False, True), 'import_shuffle': (False, True), 'auto_renumber': (False, True),
                  'aspect_ratio': ('16:9', '4:3'), 'borderless_windowed': (False, True),
                  'banner_mode': ('auto', 'always'), 'youtube_max_height': (0, 144, 240, 360, 480, 720, 1080, 1440, 2160)}
         invalid = {'startup_window': ('other', None, [], 1),
                    'startup_channel': ('other', None, [], 1),
                    'startup_channel_number': (True, False, 1.0, '1', None, -1, 2147483648),
                    'always_on_top': (0, 1, 'false', None),
-                   'import_shuffle': (0, 1, 'false', None),
+                   'import_shuffle': (0, 1, 'false', None), 'auto_renumber': (0, 1, 'false', None),
                    'aspect_ratio': ('other', None, [], 1), 'borderless_windowed': (0, 1, 'false', None),
                    'banner_mode': ('other', '', None, [], 1, True),
                    'youtube_max_height': (True, False, -1, 1, 360.0, '720', None, [], 2161)}

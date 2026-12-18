@@ -1,6 +1,9 @@
 """Tests for the AppImage builder's selective PySide6 copy."""
 
 import importlib.util
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +12,49 @@ spec = importlib.util.spec_from_file_location('build_appimage', Path(__file__).w
 assert spec is not None and spec.loader is not None
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
+
+
+class StreamlinkStageTests(unittest.TestCase):
+    def test_validate_stage_without_host_site_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            metadata = site / 'streamlink-8.6.3.dist-info'
+            metadata.mkdir()
+            (metadata / 'METADATA').write_text('Name: streamlink\nVersion: 8.6.3\n')
+            cli = site / 'streamlink_cli'
+            cli.mkdir()
+            (cli / '__init__.py').touch()
+            (cli / '__main__.py').write_text('print("streamlink 8.6.3")\n')
+            builder.check_streamlink_stage(site)
+            (cli / '__main__.py').write_text('import nonexistent_stage_dependency\n')
+            with self.assertRaisesRegex(ValueError, 'CLI check failed'):
+                builder.check_streamlink_stage(site)
+            (metadata / 'METADATA').write_text('Name: streamlink\nVersion: 1.0\n')
+            with self.assertRaisesRegex(ValueError, '8.6.3'):
+                builder.check_streamlink_stage(site)
+
+    def test_copy_and_launcher_use_bundled_python_and_private_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, bindir = root / 'stage', root / 'usr/bin'
+            source.mkdir()
+            bindir.mkdir(parents=True)
+            (source / 'bin').mkdir()
+            (source / 'bin/streamlink').write_text('host script')
+            (source / 'example.dist-info/licenses').mkdir(parents=True)
+            (source / 'example.dist-info/licenses/LICENSE').write_text('notice')
+            (source / 'streamlink_cli').mkdir()
+            (source / 'streamlink_cli/__main__.py').write_text(
+                'import sys; print("|".join(sys.argv[1:]))\n')
+            (bindir / 'python3').symlink_to(sys.executable)
+            destination = root / 'usr/lib/streamlink-site'
+            builder.copy_streamlink_stage(source, destination, bindir)
+            self.assertFalse((destination / 'bin').exists())
+            self.assertEqual((destination / 'example.dist-info/licenses/LICENSE').read_text(), 'notice')
+            env = dict(os.environ, PYTHONPATH='/nonexistent', PYTHONHOME='')
+            result = subprocess.run([str(bindir / 'streamlink'), 'one two', '--stdout'], env=env,
+                                    text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(result.stdout.strip(), 'one two|--stdout')
 
 
 class StdlibCopyTests(unittest.TestCase):

@@ -2,6 +2,7 @@
 """Build a host-derived AppImage; see packaging/BUILDING.txt for constraints."""
 import argparse
 import importlib
+import importlib.metadata
 import os
 import shutil
 import subprocess
@@ -16,7 +17,8 @@ FFMPEG_LIBRARIES = ('libavcodec.so.63', 'libavdevice.so.63', 'libavfilter.so.12'
                     'libavformat.so.63', 'libavutil.so.61', 'libswresample.so.7',
                     'libswscale.so.10')
 FFMPEG_PREFIXES = tuple(name.rsplit('.', 1)[0] + '.' for name in FFMPEG_LIBRARIES)
-DEFAULT_OUTPUT = ROOT / 'build' / 'ZapTux-0.0.1-beta-x86_64.AppImage'
+DEFAULT_OUTPUT = ROOT / 'build' / 'ZapTux-0.0.2-beta-x86_64.AppImage'
+STREAMLINK_VERSION = '8.6.3'
 
 
 def run(*args, **kwargs):
@@ -148,18 +150,58 @@ def seed_sdl3(sdl2, lib, share, loader_cache, notice=Path('/usr/share/licenses/S
     return target
 
 
+def check_streamlink_stage(site):
+    distributions = list(importlib.metadata.distributions(path=[str(site)]))
+    matches = [dist for dist in distributions if dist.metadata.get('Name', '').lower() == 'streamlink']
+    if len(matches) != 1 or matches[0].version != STREAMLINK_VERSION:
+        raise ValueError(f'Streamlink stage must contain exactly streamlink {STREAMLINK_VERSION}')
+    if not (site / 'streamlink_cli' / '__main__.py').is_file():
+        raise ValueError('Streamlink stage is missing its CLI')
+    # -S avoids accidentally satisfying imports from the builder's site-packages.
+    script = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("streamlink_cli", run_name="__main__")'
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    env.pop('PYTHONHOME', None)
+    result = subprocess.run([sys.executable, '-S', '-c', script, str(site), '--version'],
+                            capture_output=True, text=True, timeout=30, check=False, env=env)
+    if result.returncode or STREAMLINK_VERSION not in result.stdout:
+        raise ValueError(f'Streamlink stage CLI check failed: {result.stderr.strip()}')
+
+
+def copy_streamlink_stage(source, destination, bindir):
+    def ignore(directory, names):
+        ignored = set(shutil.ignore_patterns('__pycache__', '*.pyc')(directory, names))
+        if Path(directory) == source:
+            ignored.update({'bin'}.intersection(names))
+        return ignored
+
+    copy_tree(source, destination, ignore=ignore)
+    launcher = bindir / 'streamlink'
+    launcher.write_text('#!/bin/sh\nHERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+                        'export PYTHONPATH="$HERE/../lib/streamlink-site"\n'
+                        'export PYTHONNOUSERSITE=1\nexec "$HERE/python3" -s -m streamlink_cli "$@"\n')
+    launcher.chmod(0o755)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime', required=True, type=Path, help='type-2 AppImage runtime for this architecture')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--streamlink-site', required=True, type=Path,
+                        help='isolated pip --target directory containing Streamlink and dependencies')
     parser.add_argument('--ffmpeg-prefix', type=Path, help='experimental staged no-FDK FFmpeg 9 prefix (bin/ and lib/)')
     parser.add_argument('--mpv-prefix', type=Path, help='staged matching mpv CLI and libmpv (requires --ffmpeg-prefix)')
     args = parser.parse_args()
     output = (args.output or DEFAULT_OUTPUT).resolve()
+    streamlink_site = args.streamlink_site.resolve()
+    try:
+        check_streamlink_stage(streamlink_site)
+    except (ValueError, subprocess.TimeoutExpired) as exc:
+        parser.error(str(exc))
     stage = None
     if args.ffmpeg_prefix is not None:
         if args.output is None or output == DEFAULT_OUTPUT.resolve() or output.exists():
-            parser.error('--ffmpeg-prefix requires a new --output path distinct from the original beta')
+            parser.error('--ffmpeg-prefix requires a new --output path distinct from the default')
         prefix = args.ffmpeg_prefix.resolve()
         try:
             stage = staged_ffmpeg(prefix)
@@ -232,6 +274,7 @@ def main():
                 copy_pyside(source, site / name)
             else:
                 copy_tree(source, site / name)
+        copy_streamlink_stage(streamlink_site, lib / 'streamlink-site', bindir)
         shutil.copy2(Path(sys.executable).resolve(), bindir / 'python3')
         for name in ('mpv', 'ffprobe', 'node'):
             shutil.copy2(Path(tools[name]).resolve(), bindir / name)

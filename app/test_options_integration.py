@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog
 
 from app import app_test_support
-from channels import Channel, Settings
+from channels import Channel, ConfigError, Settings
 
 
 class OptionsIntegrationTests(app_test_support.AppTestCase):
@@ -33,6 +33,49 @@ class OptionsIntegrationTests(app_test_support.AppTestCase):
         window.on_shutdown_finished()
         self.assertEqual(window.video.volume, 65)
         self.assertEqual(window.volume_label.text(), '65%')
+
+    def test_saved_volume_restored_at_startup(self):
+        for volume in (0, 37, 100):
+            with self.subTest(volume=volume):
+                self.store.save(self.settings(volume=volume))
+                window = self.window()
+                self.assertEqual(window.settings.volume, volume)
+                self.assertEqual(window.volume_slider.value(), volume)
+                self.assertEqual(window.volume_label.text(), f'{volume}%')
+                self.assertEqual(window.video.volume, volume)
+
+    def test_changed_volume_persists_and_is_restored_after_restart(self):
+        for volume in (42, 0):
+            with self.subTest(volume=volume):
+                self.store.save(self.settings(volume=80))
+                window = self.window()
+                window.volume_slider.setValue(volume)
+                self.assertEqual(window.settings.volume, volume)
+                self.assertEqual(self.store.load().volume, volume)
+                window.close()
+                self.app.processEvents()
+                restarted = self.window()
+                self.assertEqual(restarted.volume_slider.value(), volume)
+                self.assertEqual(restarted.volume_label.text(), f'{volume}%')
+                self.assertEqual(restarted.video.volume, volume)
+
+    def test_volume_save_failure_preserves_saved_configuration(self):
+        self.store.save(self.settings(volume=80))
+        window = self.window()
+        original = self.store.path.read_bytes()
+        with patch.object(self.store, 'save', side_effect=ConfigError('save failed')) as save, \
+                patch('main.QMessageBox.warning') as warning:
+            window.volume_slider.setValue(0)
+        self.assertEqual(save.call_args.args[0].volume, 0)
+        warning.assert_called_once()
+        self.assertEqual(self.store.path.read_bytes(), original)
+        self.assertEqual(self.store.load().volume, 80)
+        self.assertEqual(window.settings.volume, 80)
+        self.assertEqual(window.volume_slider.value(), 0)
+        self.assertEqual(window.video.volume, 0)
+        restarted = self.window()
+        self.assertEqual(restarted.volume_slider.value(), 80)
+        self.assertEqual(restarted.video.volume, 80)
 
     def test_banner_preference_applies_and_space_persists(self):
         self.store.save(self.settings(banner_mode='always'))

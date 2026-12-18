@@ -15,8 +15,8 @@ from setup_ui.dialog import SetupDialog
 APP = QApplication.instance() or QApplication([])
 
 
-def channel(number, name, locked=False):
-    return {"number": number, "name": name, "type": "url", "source": "https://example.org", "locked": locked}
+def channel(number, name):
+    return {"number": number, "name": name, "type": "url", "source": "https://example.org"}
 
 
 class FolderDropTests(unittest.TestCase):
@@ -36,11 +36,11 @@ class FolderDropTests(unittest.TestCase):
         mime = QMimeData()
         mime.setUrls(urls)
         buttons, modifiers = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
-        enter = QDragEnterEvent(point, actions, mime, buttons, modifiers)
+        enter = QDragEnterEvent(QPointF(point), actions, mime, buttons, modifiers)
         QApplication.sendEvent(self.dialog.table.viewport(), enter)
         if not enter.isAccepted():
             return enter, None, None
-        move = QDragMoveEvent(point, actions, mime, buttons, modifiers)
+        move = QDragMoveEvent(QPointF(point), actions, mime, buttons, modifiers)
         QApplication.sendEvent(self.dialog.table.viewport(), move)
         if not move.isAccepted():
             return enter, move, None
@@ -88,28 +88,28 @@ class FolderDropTests(unittest.TestCase):
                 self.assertFalse(enter.isAccepted())
                 self.assertEqual(self.dialog._channels, before)
 
-    def test_locked_conflict_is_atomic(self):
-        self.dialog.close()
-        self.dialog = SetupDialog({"channels": [channel(1, "A"), channel(2, "Locked", True)]})
-        self.dialog.show()
-        APP.processEvents()
+    def test_row_limit_conflict_is_atomic(self):
         before = deepcopy(self.dialog._channels)
-        with patch("setup_ui.channel_table.QMessageBox.warning") as warning:
-            enter, move, drop = self.dispatch([QUrl.fromLocalFile(self.first)], self.point(1))
+        with patch("setup_ui.dialog.MAX_CHANNEL_ROW", 5), \
+             patch("setup_ui.channel_table.QMessageBox.warning") as warning:
+            enter, move, drop = self.dispatch([QUrl.fromLocalFile(self.first)], self.point(0))
         warning.assert_called_once()
-        self.assertIn("Try another drop position", warning.call_args.args[2])
+        self.assertIn("channel row limit", warning.call_args.args[2])
         assert move is not None and drop is not None
         self.assertTrue(enter.isAccepted())
         self.assertTrue(move.isAccepted())
         self.assertFalse(drop.isAccepted())
         self.assertEqual(self.dialog._channels, before)
 
-    def test_root_name_and_append(self):
+    def test_root_name_in_empty_row(self):
         _, _, drop = self.dispatch([QUrl.fromLocalFile(os.path.abspath(os.sep))], self.point(1, True))
         assert drop is not None
         self.assertTrue(drop.isAccepted())
-        self.assertTrue(self.dialog._channels[-1]["name"].strip())
-        self.assertEqual(self.dialog._channels[-1]["source"], os.path.abspath(os.sep))
+        root = self.dialog._channels[1]
+        self.assertEqual(root["number"], 2)
+        self.assertTrue(root["name"].strip())
+        self.assertEqual(root["source"], os.path.abspath(os.sep))
+        self.assertEqual(self.dialog._channels[-1]["number"], 5)
 
 
 if __name__ == "__main__":

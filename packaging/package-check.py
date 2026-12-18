@@ -1,6 +1,7 @@
 """Exercise the packaged interpreter, Qt, libmpv, and external executables."""
 import ctypes.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,10 @@ def main():
         instance.close(done.set)
         if not done.wait(15):
             raise RuntimeError('libmpv shutdown timed out')
-    for command in ('yt-dlp', 'mpv', 'ffprobe', 'node'):
+    streamlink = Path(__file__).parent.parent / 'bin/streamlink'
+    if Path(os.path.realpath(shutil.which('streamlink') or '')) != streamlink:
+        raise RuntimeError('streamlink on PATH is not the packaged executable')
+    for command in ('streamlink', 'yt-dlp', 'mpv', 'ffprobe', 'node'):
         flag = '-version' if command == 'ffprobe' else '--version'
         result = subprocess.run([command, flag], check=True, capture_output=True,
                                 text=True, timeout=15)

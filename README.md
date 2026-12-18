@@ -1,14 +1,18 @@
 # ZapTux
 
-ZapTux is a keyboard-driven virtual TV for Linux. Create your own channel lineup from local video folders, online streams and YouTube playlists. See [CHANGELOG.md](CHANGELOG.md) for the 0.0.1 release notes and [ROADMAP.md](ROADMAP.md) for planned improvements.
+ZapTux is a keyboard-driven virtual TV for Linux. Create a channel lineup from local files and folders, online streams, and supported YouTube playlists and channel uploads. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for current status.
 
-## Local AppImage candidate
+## 0.0.2 beta candidate
 
-See [packaging/BUILDING.txt](packaging/BUILDING.txt) for the host-derived AppImage build recipe. Build outputs and local review materials under `build/` are excluded from Git; a fresh checkout does not include them. The current local x86-64 candidate passed package checks; earlier candidates played YouTube uploads, live and playlist sources with sound on the development machine running Fedora 45 KDE. Fedora 45 is the proposed first target, not a general Linux compatibility claim. Earlier candidates failed on Ubuntu 22.04 and Alpine; clean desktop launch and Setup persistence remain unverified.
+The changes described here are a **candidate, not yet released**. A local 0.0.2 AppImage passed host package checks, but real desktop playback, clean-system compatibility and distribution review remain unverified. The published 0.0.1 AppImage predates these changes.
+
+[packaging/BUILDING.txt](packaging/BUILDING.txt) describes the host-derived build recipe; `build/` outputs and local review materials are not included in a fresh checkout. Earlier x86-64 candidates were tested on the development machine running Fedora 45 KDE, but failed on Ubuntu 22.04 and Alpine. Clean-system installation and broader Linux compatibility remain unverified. Before distributing a new build, complete the artifact-specific dependency, source and license review in [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 
 ## Run from source
 
-Use a Linux graphical session with Python 3, PySide6, libmpv, OpenGL and working audio/video drivers installed. Install `yt-dlp` on `PATH` for YouTube sources and `ffprobe` for folder discovery; YouTube extraction may also need a supported JavaScript runtime and yt-dlp's supporting components. Optional background offline checks use the `mpv` executable. Exact minimum versions and clean-system installation have not been established; dependency availability and codecs depend on your distribution and libmpv build.
+Use a Linux graphical session with Python 3, PySide6, a libmpv build supporting software rendering and its yt-dlp hook, OpenGL, and working audio/video drivers. Install `yt-dlp` on `PATH` for YouTube sources and `ffprobe` for folder discovery; YouTube extraction may also need a supported JavaScript runtime and yt-dlp's supporting components. Optional background offline checks use the `mpv` executable. Exact minimum versions and clean-system installation have not been established; codecs and dependency availability depend on your distribution and libmpv build.
+
+For the optional Streamlink candidate in direct YouTube `/live` playback, provide a compatible isolated Python package stage and its dependencies. `./scripts/launch.sh` discovers `build/streamlink-site` when it contains `streamlink`, unless `ZAPTUX_STREAMLINK_SITE` is explicitly set; set that variable to a compatible stage for direct `python3 app/main.py` launches. The worker uses the current Python interpreter and does not install dependencies. Streamlink 8.6.3 was tested in a local stage, which is not included in a fresh checkout. Without a usable stage or packaged runtime, the Streamlink candidate cannot run; direct mpv playback is still attempted. Third-party components have their own licensing and compatibility requirements.
 
 From the project directory:
 
@@ -20,7 +24,7 @@ python3 app/main.py
 
 The app may choose XWayland automatically on KDE Wayland; explicit Qt platform selections are respected. To request XWayland explicitly, use `./scripts/launch-xwayland.sh`. A graphical session and suitable Qt platform plugin are required.
 
-On an empty configuration, Setup opens automatically. Under Channels, insert a channel, enter a unique number, name and source, then save. Source type is inferred when edited: network URLs, existing local folders and other file paths are classified separately. You can also drag local folders into the table. F12 reopens Setup; changes take effect after a successful save. Inactive channels are skipped during navigation. See [app/README.md](app/README.md) for detailed behavior and [setup_ui/README.md](setup_ui/README.md) for list editing.
+On an empty configuration, Setup opens automatically. Under Channels, enter a name and source in the desired numbered row, then save. Source type is inferred when edited: network URLs, existing local folders and other file paths are classified separately. You can also drag local folders into the table. F12 reopens Setup; changes take effect after a successful save. Inactive channels are skipped during navigation. See [app/README.md](app/README.md) for detailed behavior and [setup_ui/README.md](setup_ui/README.md) for list editing.
 
 ## Sources and channel lists
 
@@ -37,25 +41,28 @@ Folder and YouTube sessions start at a random video and offset, retain their ord
 | Key or action | Effect in the viewing window |
 | --- | --- |
 | Up / Down | Select next / previous active channel; the final selection loads after a one-second pause. |
+| Digits | Show the entered number in the banner and select the channel 1 second after the last digit; invalid or inactive channels are ignored. |
+| F2 | Select a random playable channel. |
 | F12 | Open Setup. |
 | F11 or Alt+Enter | Toggle fullscreen. Double-clicking the viewing area also toggles it. |
 | Space | Toggle the channel banner between always shown and auto-hide. |
 | Escape | Exit. The window hides while cleanup finishes. |
 | Move mouse | Reveal the banner, with navigation, volume and menu controls. |
 
-Numeric channel entry is not implemented. Volume starts at 100% each launch; the banner slider affects ZapTux playback and offline noise, not system volume. Setup's YouTube quality preference applies on the next video load. Auto leaves selection to mpv; other choices prefer the nearest available reported resolution, which may be higher or lower. For 1080p, 1440p and 2160p preferences, the render frame matches the requested height; other choices use the default 720p frame. The actual source may differ, and rendering at higher resolutions can use substantially more resources. The frame does not adapt to window or display size.
+The banner slider controls ZapTux playback and offline noise, not system volume. Its setting is saved between sessions. Setup's YouTube quality preference applies on the next video load. Auto leaves selection to mpv; other choices prefer the nearest available reported resolution, which may be higher or lower. For 1080p, 1440p and 2160p preferences, the render frame matches the requested height; other choices use the default 720p frame. The actual source may differ, and rendering at higher resolutions can use substantially more resources. The frame does not adapt to window or display size.
 
 ## Beta limitations and data
 
-- Failed or unavailable sources show offline static and noise when available, otherwise a dark status screen. Selected offline folder and YouTube virtual channels retry discovery periodically while the app runs. Direct URL loads that report an extractor sign-in hint retry up to five times, three seconds apart, while keeping the previous player when possible; after exhaustion they show Offline. Recovery from changed playlists and directories is experimental; equal-count YouTube changes can go unnoticed. Playback can lag the virtual schedule, and real-world network cancellation, resource cleanup, audio handoff and sustained rendering performance need further verification.
+- Failed or unavailable sources show offline static and noise when available, otherwise a dark status screen. Selected offline folder and YouTube virtual channels retry discovery periodically while the app runs. Direct YouTube `/live` URLs race mpv against Streamlink, if available, for up to five rounds, with a three-second delay after both fail and a 60-second timeout per round, including capacity waits. The previous channel stays active where possible; handoff errors are terminal. Other direct URLs and virtual-TV sources do not use this race. Some direct extractor sign-in failures also retry. Site restrictions and network failures can still prevent playback.
+- Recovery from changed playlists and directories is experimental; equal-count YouTube changes can go unnoticed. Playback can lag the virtual schedule. Real-world cancellation, cleanup, audio handoff and sustained rendering performance need further verification; abrupt GUI termination or detached descendants can escape process cleanup.
 - The current video backend uses software frames at 1280 × 720 by default. Display backend, compositor and hardware differences can affect rendering, window controls and always-on-top behavior. The Qt offscreen platform is not a substitute for graphical playback testing.
 - Settings are stored as `settings.json` under Qt's per-user `AppConfigLocation` for organization/application `ZapTux`. Invalid or unreadable settings are not automatically overwritten: back up and repair or move the file manually, then restart. Avoid concurrent writers.
 - Private per-launch `audio-<pid>.log` files in Qt's ZapTux cache record playback channel numbers, failure categories and player events without source URLs or error text. They can reveal viewing activity and are not automatically deleted.
 - Discovery and session caches live under Qt's per-user `CacheLocation` for ZapTux. They can contain media URLs, local paths and titles **in plaintext**, including sensitive URL parameters; avoid secrets in sources if this is unacceptable. Abrupt termination does not checkpoint sessions. See [app/README.md](app/README.md) for cache details and recovery.
-- Compatibility with Linux distributions and display backends varies; the local AppImage has not been tested on every system.
+- Compatibility varies across Linux distributions, display backends, drivers, codecs and third-party tool versions; supported minimum versions are not yet established.
 
 ## License and development
 
-ZapTux's own code is MIT licensed; see [LICENSE](LICENSE). Third-party components have their own licenses.
+ZapTux's own code is MIT licensed; see [LICENSE](LICENSE). Third-party components have their own licenses. A license statement here is not distribution clearance: review the actual bundled dependencies, notices, source obligations and asset terms for each build before sharing it.
 
 For component documentation and test commands, see [app/README.md](app/README.md), [virtual_tv/README.md](virtual_tv/README.md), and [ROADMAP.md](ROADMAP.md). The separate [rendering prototype](prototype/) and [isolation experiment](isolation/README.md) are development experiments, not the current app backend.

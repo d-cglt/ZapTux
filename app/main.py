@@ -2,6 +2,7 @@
 
 import logging
 import os
+import random
 import sys
 import threading
 import time
@@ -139,6 +140,7 @@ class Window(QMainWindow):
         self.selected = None
         self.pending = None
         self.loading_channel = None
+        self.loading_live_race = False
         self.direct_auth_channel = None
         self.direct_auth_retries = 0
         self.direct_auth_retry_at = None
@@ -158,6 +160,8 @@ class Window(QMainWindow):
         self.unsupported = False
         self.navigation_target = None
         self.navigation_deadline = None
+        self.numeric_digits = ''
+        self.numeric_deadline = None
         self.closing = False
         self.shutdown_complete = False
         self.video_resetting = False
@@ -176,7 +180,7 @@ class Window(QMainWindow):
         self.session_path = Path(cache_path).parent / 'sessions.json'
         self.session_save_worker = None
         self.sessions = (restore_sessions(load_sessions(self.session_path),
-                         (c for c in self.settings.channels if c.active and self.discovery_kind(c) in ('directory', 'youtube')),
+                         (c for c in self.settings.channels if c.active and c.source.strip() and self.discovery_kind(c) in ('directory', 'youtube')),
                          time.monotonic(), time.time(), YouTubeSession) if not self.config_error else {})
         self.virtual_channel = None
         self.directory_recovery = None
@@ -191,6 +195,7 @@ class Window(QMainWindow):
         self.setWindowIcon(QIcon(str(ROOT / 'packaging' / 'zaptux.svg')))
         self.resize(960, 540)
         self.video = video_factory(self)
+        self.video.set_volume(self.settings.volume)
         self.video.shutdown_finished.connect(self.on_shutdown_finished)
 
 
@@ -220,10 +225,10 @@ class Window(QMainWindow):
         self.volume_slider = QSlider(Qt.Orientation.Horizontal, volume_row)
         self.volume_slider.setAccessibleName('Application volume')
         self.volume_slider.setRange(0, 100)
-        self.volume_slider.setValue(100)
+        self.volume_slider.setValue(self.settings.volume)
         self.volume_slider.setMinimumWidth(140)
         volume_layout.addWidget(self.volume_slider)
-        self.volume_label = QLabel('100%', volume_row)
+        self.volume_label = QLabel(f'{self.settings.volume}%', volume_row)
         self.volume_label.setMinimumWidth(self.volume_label.fontMetrics().horizontalAdvance('100%'))
         volume_layout.addWidget(self.volume_label)
         volume_action = QWidgetAction(self.menu)
@@ -426,7 +431,7 @@ class Window(QMainWindow):
         channels = tuple(updated if c.number == current.number else c for c in self.settings.channels)
         settings = replace(self.settings, channels=channels)
         if deactivate and settings.last_channel == current.number:
-            remaining = [c.number for c in channels if c.active]
+            remaining = [c.number for c in channels if c.active and c.source.strip()]
             next_number = next((n for n in remaining if n > current.number), remaining[0] if remaining else None)
             settings = replace(settings, last_channel=next_number)
         if not self.persist(settings, quiet=quiet):
@@ -440,7 +445,7 @@ class Window(QMainWindow):
         if (self.closing or self.selected != channel.number
                 or not any(c == channel for c in self.settings.channels)):
             return
-        remaining = [c.number for c in self.settings.channels if c.active]
+        remaining = [c.number for c in self.settings.channels if c.active and c.source.strip()]
         next_number = next((n for n in remaining if n > channel.number), remaining[0] if remaining else None)
         self.select(next_number)
 
@@ -452,13 +457,14 @@ class Window(QMainWindow):
             self.last_live_observation = key
             self.observe_channel(channel, True)
 
-    def show_offline(self, channel, *, reason='unspecified'):
+    def show_offline(self, channel, *, reason='unspecified', observe=True):
         retrying = self.offline_retrying
         if self.offline_static is None:
             playback_log.warning('channel offline channel=%s reason=%s player_state=%s pending=%s discovering=%s',
                                  channel.number if channel else 'none', reason, self.video.status[0],
                                  self.pending is not None, self.discovering)
-            self.observe_channel(channel, False)
+            if observe:
+                self.observe_channel(channel, False)
             preserve_static = (retrying and self.offline_retry_player is not None
                                and self.video.current is self.offline_retry_player)
             if not preserve_static:
@@ -521,7 +527,7 @@ class Window(QMainWindow):
             return
         today = date.today()
         for channel in self.settings.channels:
-            if (not channel.active or not channel.offline_count or not channel.offline_last_date
+            if (not channel.active or not channel.source.strip() or not channel.offline_count or not channel.offline_last_date
                     or channel.number == self.selected):
                 continue
             if (today - date.fromisoformat(channel.offline_last_date)).days < interval:
@@ -586,6 +592,20 @@ class Window(QMainWindow):
             pass
         return None
 
+    @staticmethod
+    def is_direct_youtube_live(channel):
+        if channel.type != 'url':
+            return False
+        try:
+            parts = urlsplit(channel.source)
+            path = parts.path.rstrip('/')
+            return (parts.scheme.lower() in ('http', 'https')
+                    and (parts.hostname or '').lower() in
+                    ('youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com')
+                    and (path.endswith('/live') or (path.startswith('/live/') and path.count('/') == 2)))
+        except ValueError:
+            return False
+
     def youtube_quality_options(self, channel):
         if not self.settings.youtube_max_height or channel.type not in ('url', 'playlist'):
             return {}
@@ -612,6 +632,7 @@ class Window(QMainWindow):
         self.direct_auth_retry_at = None
 
     def select(self, number, *, fresh=False):
+        self.clear_numeric_input()
         self.clear_direct_auth_retry(cancelled=True)
         self.offline_retrying = fresh
         self.offline_retry_player = self.video.current if fresh and self.offline_static == 'active' else None
@@ -634,7 +655,7 @@ class Window(QMainWindow):
         self.navigation_target = None
         self.navigation_deadline = None
         self.unsupported = False
-        channels = tuple(c for c in self.settings.channels if c.active)
+        channels = tuple(c for c in self.settings.channels if c.active and c.source.strip())
         self.sessions = {channel: session for channel, session in self.sessions.items() if channel in channels}
         if not channels:
             self.selected = None
@@ -645,7 +666,8 @@ class Window(QMainWindow):
                 self.video_resetting = True
                 self.video.shutdown()
             self.update_hud(None, 'offline')
-            message = 'No active channels. Press F12 for setup.' if self.settings.channels else 'No channels. Press F12 for setup.'
+            message = ('No active channels with a source. Press F12 for setup.' if self.settings.channels
+                       else 'No channels. Press F12 for setup.')
             self.show_status(message)
             return
         channel = next((c for c in channels if c.number == number), channels[0])
@@ -697,6 +719,7 @@ class Window(QMainWindow):
         if self.pending is None or self.closing or self.video_resetting:
             return
         channel = self.pending
+        self.loading_live_race = False
         kind = self.discovery_kind(channel)
         playback_log.info('channel load channel=%d path=%s', channel.number,
                           kind or ('direct_url' if channel.type == 'url' else 'direct_file'))
@@ -730,7 +753,11 @@ class Window(QMainWindow):
             self.loading_channel = channel
             if self.video.current is None:
                 self.show_status('')
-            if channel.type == 'url':
+            load_live_race = getattr(self.video, 'load_live_race', None)
+            if channel.type == 'url' and self.is_direct_youtube_live(channel) and callable(load_live_race):
+                self.loading_live_race = True
+                load_live_race(channel.source, timeout=60, **self.youtube_quality_options(channel))
+            elif channel.type == 'url':
                 self.video.load_file(channel.source, timeout=60, preserve_current_on_failure=True,
                                      **self.youtube_quality_options(channel))
             else:
@@ -925,6 +952,13 @@ class Window(QMainWindow):
     def tick(self):
         if self.closing or self.video_resetting:
             return
+        if self.numeric_deadline is not None and time.monotonic() >= self.numeric_deadline:
+            digits = self.numeric_digits
+            self.clear_numeric_input()
+            if not self.setup_open and digits.isdecimal():
+                number = int(digits)
+                if any(c.number == number and c.active and c.source.strip() for c in self.settings.channels):
+                    self.select(number)
         if self.navigation_target is not None:
             if self.navigation_deadline is not None and time.monotonic() >= self.navigation_deadline:
                 self.select(self.navigation_target)
@@ -992,6 +1026,8 @@ class Window(QMainWindow):
         if self.virtual_waiting:
             return
         if state == 'loaded' or (state == 'idle' and self.video.current is not None and channel == self.live_channel):
+            if channel == self.loading_channel and channel == self.live_channel:
+                self.loading_live_race = False
             if self.direct_auth_channel is not None:
                 playback_log.info('direct URL auth retry succeeded channel=%d retries=%d',
                                   self.direct_auth_channel.number, self.direct_auth_retries)
@@ -1014,7 +1050,7 @@ class Window(QMainWindow):
                                  channel.number if channel else 'none', state, self.timeline is not None)
             if (state == 'error' and self.timeline is None and channel is not None
                     and channel.active and channel == self.loading_channel and channel.type == 'url'
-                    and self.discovery_kind(channel) is None
+                    and self.discovery_kind(channel) is None and not self.loading_live_race
                     and getattr(self.video, 'extractor_hint', None) == 'authentication_required'):
                 if self.direct_auth_retries < DIRECT_AUTH_MAX_RETRIES:
                     self.direct_auth_channel = channel
@@ -1039,7 +1075,8 @@ class Window(QMainWindow):
                     self.virtual_waiting = True
                     self.advance_timeline()
                     return
-            self.show_offline(channel, reason='player_' + state)
+            race_failure = self.loading_live_race and channel is not None and channel == self.loading_channel
+            self.show_offline(channel, reason='player_' + state, observe=not race_failure)
         elif state == 'loading':
             self.hud.update_hud(channel, 'loading', reveal=not same_channel)
         elif state == 'idle' and channel is not None:
@@ -1049,6 +1086,8 @@ class Window(QMainWindow):
         self.volume_label.setText(f'{value}%')
         if not self.closing and not self.video_resetting:
             self.video.set_volume(value)
+        if not self.closing and value != self.settings.volume:
+            self.persist(replace(self.settings, volume=value))
 
     def open_menu(self):
         if self.closing:
@@ -1326,11 +1365,12 @@ class Window(QMainWindow):
     def run_setup(self):
         self.navigation_target = None
         self.navigation_deadline = None
+        self.clear_numeric_input()
         self.tick()
         data = asdict(self.settings)
         data['channels'] = list(data['channels'])
         data['separators'] = list(data['separators'])
-        dialog = SetupDialog(data, self)
+        dialog = SetupDialog(data, self, current_channel_number=self.selected)
         dialog.setCursor(Qt.CursorShape.ArrowCursor)
         result = dialog.exec()
         if self.closing:
@@ -1343,6 +1383,17 @@ class Window(QMainWindow):
             result_settings = dialog.result_settings()
             if not isinstance(result_settings, dict):
                 raise TypeError('Setup did not return valid settings')
+            result_settings = dict(result_settings)
+            # Optional transaction-local old-number -> new-number (or None if deleted).
+            number_map = result_settings.pop('_channel_number_map', None)
+            if number_map is not None and (not isinstance(number_map, dict) or any(
+                    type(old) is not int or old < 0 or
+                    (new is not None and (type(new) is not int or new < 0))
+                    for old, new in number_map.items())):
+                raise ValueError('Setup returned an invalid channel number mapping')
+            selected = self.selected
+            if number_map is not None and selected in number_map:
+                selected = number_map[selected]
             result_settings['fullscreen'] = self.settings.fullscreen
             result_settings['borderless_geometry'] = self.settings.borderless_geometry
             if self.settings.borderless_windowed and not result_settings.get('borderless_windowed', False):
@@ -1350,16 +1401,29 @@ class Window(QMainWindow):
                 if geometry.isValid():
                     result_settings['borderless_geometry'] = geometry.getRect()
             updated = Settings.from_dict(result_settings)
+            if self.selected is not None and number_map is not None and self.selected in number_map:
+                playable = [c.number for c in updated.channels if c.active and c.source.strip()]
+                if selected not in playable:
+                    position = selected if selected is not None else self.selected
+                    selected = next((number for number in playable if number > position),
+                                    playable[0] if playable else None)
+                updated = replace(updated, last_channel=selected)
         except (ValueError, TypeError) as exc:
             QMessageBox.warning(self, 'Configuration error', str(exc))
             return
         if self.persist(updated):
             self.apply_live_options()
-            self.select(self.selected if self.selected is not None else updated.last_channel)
+            self.select(selected if self.selected is not None else updated.last_channel)
+
+    def clear_numeric_input(self):
+        self.numeric_digits = ''
+        self.numeric_deadline = None
+        self.hud.set_number_input(None)
 
     def navigate(self, direction):
         """Preview a channel and debounce loading, regardless of input method."""
-        numbers = [channel.number for channel in self.settings.channels if channel.active]
+        self.clear_numeric_input()
+        numbers = [channel.number for channel in self.settings.channels if channel.active and channel.source.strip()]
         if self.closing or not numbers:
             return
         self.sync_live_channel()
@@ -1381,7 +1445,23 @@ class Window(QMainWindow):
         if self.closing:
             return
         key = event.key()
-        if key == Qt.Key.Key_Escape:
+        if (Qt.Key.Key_0 <= key <= Qt.Key.Key_9
+                and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)):
+            if not event.isAutoRepeat():
+                self.navigation_target = self.navigation_deadline = None
+                self.numeric_digits = (self.numeric_digits + str(key - Qt.Key.Key_0)
+                                       if len(self.numeric_digits) < 32 else 'x' * 32)
+                self.numeric_deadline = time.monotonic() + 1.0
+                self.hud.set_number_input(self.numeric_digits)
+            event.accept()
+        elif key == Qt.Key.Key_F2:
+            if not event.isAutoRepeat():
+                self.clear_numeric_input()
+                channels = [c.number for c in self.settings.channels if c.active and c.source.strip()]
+                alternatives = [number for number in channels if number != self.selected]
+                if alternatives or channels:
+                    self.select(random.choice(alternatives or channels))
+        elif key == Qt.Key.Key_Escape:
             self.close()
         elif key == Qt.Key.Key_F12:
             self.open_setup()
@@ -1462,6 +1542,7 @@ class Window(QMainWindow):
                 self.offline_probe_worker.cancel()
             self.navigation_target = None
             self.navigation_deadline = None
+            self.clear_numeric_input()
             self.pending = None
             self.cancel_discovery()
             if not self.config_error:
@@ -1505,7 +1586,7 @@ def configure_audio_log(cache_dir):
     logger.setLevel(logging.INFO)
     logger.addHandler(handler)
     logger.propagate = False
-    logger.info('audio diagnostics started; application volume defaults to 100')
+    logger.info('audio diagnostics started')
     return path
 
 

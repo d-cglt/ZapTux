@@ -33,6 +33,7 @@ class Hud(QWidget):
         self.hide_timer.setInterval(3000)
         self.hide_timer.timeout.connect(self._hide_if_idle)
         self._display = None
+        self._number_input = None
         self._progress = None
         self._mouse_anchor = None
         self._hovered = None
@@ -75,11 +76,11 @@ class Hud(QWidget):
 
     def _restart_hide_timer(self):
         self.hide_timer.stop()
-        if self._display is not None and self._display[2] not in ('loading', 'preparing') and not self._inside and self._pressed is None and not self._menu_open and not self._pinned:
+        if self._number_input is None and self._display is not None and self._display[2] not in ('loading', 'preparing') and not self._inside and self._pressed is None and not self._menu_open and not self._pinned:
             self.hide_timer.start(3000)
 
     def _hide_if_idle(self):
-        if not self._inside and self._pressed is None and not self._menu_open and not self._pinned and self._display is not None and self._display[2] not in ('loading', 'preparing'):
+        if self._number_input is None and not self._inside and self._pressed is None and not self._menu_open and not self._pinned and self._display is not None and self._display[2] not in ('loading', 'preparing'):
             self.hide()
 
     def set_pinned(self, pinned):
@@ -175,9 +176,11 @@ class Hud(QWidget):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
-        if self._display is None:
+        if self._display is None and self._number_input is None:
             return
-        number, name, state = self._display
+        number, name, state = self._display if self._display is not None else ('', '', '')
+        if self._number_input is not None:
+            number = self._number_input
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -257,6 +260,18 @@ class Hud(QWidget):
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, title_width))
 
+    def set_number_input(self, digits):
+        """Temporarily show entered digits without changing the playback display."""
+        self._number_input = digits
+        self.update()
+        if digits is not None:
+            self.reposition()
+            self.show()
+            self.raise_()
+        elif self._display is None:
+            self.hide()
+        self._restart_hide_timer()
+
     def displays_channel(self, channel):
         """Whether the current banner represents this channel, regardless of player state."""
         return channel is not None and self._display is not None and self._display[:2] == (channel.number, channel.name)
@@ -267,7 +282,8 @@ class Hud(QWidget):
             self.hide_timer.stop()
             self._display = None
             self._progress = None
-            self.hide()
+            if self._number_input is None:
+                self.hide()
             return
         display = (channel.number, channel.name, state)
         if state not in ('loading', 'preparing'):

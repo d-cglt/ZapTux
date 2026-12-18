@@ -4,13 +4,14 @@ import time
 from typing import Any, cast
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 from app import app_test_support
 from channels import Channel, ConfigError, Settings
+from setup_ui.dialog import SetupDialog
 
 
 class AppTests(app_test_support.AppTestCase):
@@ -40,6 +41,157 @@ class AppTests(app_test_support.AppTestCase):
                 window = self.window()
                 self.assertEqual(window.video.load_options[-1],
                                  {'timeout': 60, 'youtube_max_height': height, 'frame_size': frame, 'preserve_current_on_failure': True})
+
+    def test_direct_youtube_live_routing_and_quality(self):
+        cases = (('https://www.youtube.com/@station/live', 'live_race'),
+                 ('https://m.youtube.com/channel/abc/live/?feature=share', 'live_race'),
+                 ('https://youtube.com/live/video123', 'live_race'),
+                 ('https://youtube.com/watch?v=video123', 'file'),
+                 ('https://youtu.be/video123', 'file'),
+                 ('https://youtube.com.example/@station/live', 'file'),
+                 ('https://example.test/live', 'file'),
+                 ('https://youtube.com/live/video123/extra', 'file'))
+        for source, method in cases:
+            with self.subTest(source=source):
+                self.store.save(Settings(False, 1, (Channel(1, 'URL', 'url', source),), youtube_max_height=1080))
+                window = self.window()
+                self.assertEqual(window.video.load_methods[-1], method)
+                if method == 'live_race':
+                    self.assertEqual(window.video.load_options[-1],
+                                     {'timeout': 60, 'youtube_max_height': 1080, 'frame_size': (1920, 1080)})
+                else:
+                    self.assertTrue(window.video.load_options[-1]['preserve_current_on_failure'])
+
+    def test_live_url_falls_back_when_race_unavailable(self):
+        channels = (Channel(1, 'Old', 'file', '/old'),
+                    Channel(2, 'Live', 'url', 'https://youtube.com/@station/live'))
+        for missing in (True, False):
+            with self.subTest(missing=missing), patch.object(app_test_support.Video, 'load_live_race', None), \
+                    patch('main.time.monotonic', return_value=10) as clock:
+                if missing:
+                    delattr(app_test_support.Video, 'load_live_race')
+                self.store.save(Settings(False, 1, channels, youtube_max_height=1080))
+                window = self.window()
+                window.video.handoff.status = ('loaded', None)
+                window.tick()
+                old = window.video.current
+                window.select(2)
+                options = {'timeout': 60, 'youtube_max_height': 1080, 'frame_size': (1920, 1080),
+                           'preserve_current_on_failure': True}
+                self.assertEqual(window.video.load_methods[-1], 'file')
+                self.assertEqual(window.video.load_options[-1], options)
+                window.video.fail_load(hint='authentication_required')
+                window.tick()
+                self.assertIs(window.video.current, old)
+                self.assertIsNone(window.offline_static)
+                self.assertEqual(window.direct_auth_retry_at, 13)
+                clock.return_value = 13
+                window.tick()
+                self.assertEqual(window.video.load_methods[-1], 'file')
+                self.assertEqual(window.video.load_options[-1], options)
+                self.assertEqual(window.video.loads.count(channels[1].source), 2)
+
+    def test_live_race_waits_for_terminal_result_and_does_not_retry_auth(self):
+        channels = (Channel(1, 'Old', 'file', '/old'),
+                    Channel(2, 'Live', 'url', 'https://youtube.com/@station/live'))
+        self.store.save(Settings(False, 1, channels))
+        window = self.window()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        old = window.video.current
+        window.select(2)
+        with patch.object(window, 'observe_channel', wraps=window.observe_channel) as observe:
+            for _ in range(5):
+                window.tick()
+                self.assertIsNone(window.offline_static)
+                self.assertIs(window.video.current, old)
+                observe.assert_not_called()
+            window.video.fail_load(hint='authentication_required')
+            window.tick()
+            self.assertEqual(window.offline_static, 'waiting')
+            self.assertIsNone(window.direct_auth_retry_at)
+            self.assertEqual(window.video.loads.count(channels[1].source), 1)
+            observe.assert_not_called()
+
+    def test_live_race_terminal_failures_do_not_record_offline(self):
+        channel = Channel(1, 'Live', 'url', 'https://youtube.com/@station/live',
+                          offline_count=1, offline_last_date='2000-01-01')
+        for state in ('error', 'timeout'):
+            with self.subTest(state=state):
+                self.store.save(Settings(False, 1, (channel,), auto_remove_after=2))
+                window = self.window()
+                with patch.object(window, 'observe_channel', wraps=window.observe_channel) as observe:
+                    window.video.fail_load(state=state)
+                    window.tick()
+                    self.app.processEvents()
+                    observe.assert_not_called()
+                self.assertEqual(window.offline_static, 'waiting')
+                self.assertEqual(window.settings.channels[0], channel)
+                self.assertEqual(self.store.load().channels[0], channel)
+                self.assertEqual(window.selected, 1)
+                window.close()
+
+    def test_offline_observation_after_race_success_and_for_other_sources(self):
+        cases = (('https://youtube.com/@station/live', True),
+                 ('https://example.test/live', False))
+        for source, race_succeeds in cases:
+            with self.subTest(source=source):
+                channel = Channel(1, 'Channel', 'url', source)
+                self.store.save(Settings(False, 1, (channel,), auto_remove_after=1))
+                window = self.window()
+                if race_succeeds:
+                    window.video.handoff.status = ('loaded', None)
+                    window.tick()
+                with patch.object(window, 'observe_channel', wraps=window.observe_channel) as observe:
+                    window.video.fail_load()
+                    window.tick()
+                    observe.assert_called_once_with(channel, False)
+                self.assertFalse(window.settings.channels[0].active)
+                self.assertEqual(window.settings.channels[0].offline_count, 1)
+                window.close()
+
+    def test_live_race_success_and_timeout(self):
+        channel = Channel(1, 'Live', 'url', 'https://youtube.com/@station/live')
+        for state in ('loaded', 'timeout'):
+            with self.subTest(state=state):
+                self.store.save(Settings(False, 1, (channel,)))
+                window = self.window()
+                window.video.handoff.status = (state, None)
+                window.tick()
+                self.assertIsNone(window.direct_auth_retry_at)
+                if state == 'loaded':
+                    self.assertIsNone(window.offline_static)
+                    self.assertEqual(window.hud._display, (1, 'Live', 'live'))
+                else:
+                    self.assertEqual(window.offline_static, 'waiting')
+                self.assertEqual(window.video.loads.count(channel.source), 1)
+
+    def test_live_race_navigation_and_close_cancel_late_completion(self):
+        channels = (Channel(1, 'Old', 'file', '/old'),
+                    Channel(2, 'Live', 'url', 'https://youtube.com/@station/live'))
+        for action in ('navigate', 'close'):
+            with self.subTest(action=action):
+                self.store.save(Settings(False, 1, channels))
+                window = self.window()
+                window.video.handoff.status = ('loaded', None)
+                window.tick()
+                old = window.video.current
+                window.select(2)
+                generation = window.video.handoff.generation
+                if action == 'navigate':
+                    window.select(1)
+                else:
+                    window.close()
+                window.video.handoff.finish(generation)
+                window.tick()
+                self.assertEqual(window.video.loads.count(channels[1].source), 1)
+                self.assertIsNone(window.direct_auth_retry_at)
+                if action == 'navigate':
+                    self.assertIs(window.video.current, old)
+                    self.assertIsNone(window.offline_static)
+                else:
+                    self.assertTrue(window.video.stopped)
+                    self.assertIsNone(window.video.current)
 
     def test_playback_logs_channel_and_failure_without_source_or_error_details(self):
         source = 'https://example.test/secret?token=private'
@@ -343,6 +495,164 @@ class AppTests(app_test_support.AppTestCase):
         self.assertEqual([c.number for c in self.store.load().channels], [1, 11])
         self.assertEqual(window.selected, 11)
 
+    def test_blank_sources_are_skipped_for_startup_selection_and_navigation(self):
+        channels = (Channel(1, '', 'file', '  '), Channel(2, '', 'file', '/two'),
+                    Channel(3, 'Unfinished', 'url', ''), Channel(4, 'Four', 'file', '/four'))
+        self.store.save(Settings(False, 1, channels))
+        window = self.window()
+        self.assertEqual(window.selected, 2)
+        self.assertEqual(window.video.loads, ['/two'])
+        window.select(3)
+        self.assertEqual(window.selected, 2)
+        window.navigate(1)
+        self.assertEqual(window.navigation_target, 4)
+        window.navigate(1)
+        self.assertEqual(window.navigation_target, 2)
+        window.settings = Settings(False, 1, (channels[0], channels[2]))
+        window.select(1)
+        self.assertIsNone(window.selected)
+        window.navigate(1)
+        self.assertIsNone(window.navigation_target)
+        self.assertNotIn('', window.video.loads)
+        self.assertNotIn('  ', window.video.loads)
+
+    def test_setup_number_map_preserves_selected_identity_without_persisting_map(self):
+        channels = (Channel(1, 'One', 'file', '/one'), Channel(2, 'Two', 'file', '/two'))
+        self.store.save(Settings(False, 2, channels))
+        window = self.window()
+        with patch('main.SetupDialog') as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = {
+                'fullscreen': False, 'last_channel': 2,
+                'channels': [{'number': 1, 'name': 'Two', 'type': 'file', 'source': '/two'},
+                             {'number': 2, 'name': 'One', 'type': 'file', 'source': '/one'}],
+                '_channel_number_map': {1: 2, 2: 1}}
+            window.open_setup()
+        self.assertEqual(window.selected, 1)
+        self.assertEqual(self.store.load().last_channel, 1)
+        self.assertEqual(window.video.loads[-1], '/two')
+        self.assertNotIn('_channel_number_map', self.store.path.read_text())
+
+    def test_real_setup_swap_preserves_playing_channel_on_restart(self):
+        channels = (Channel(1, 'One', 'file', '/one'), Channel(2, 'Two', 'file', '/two'))
+        self.store.save(Settings(False, 2, channels))
+        window = self.window()
+        window.show()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        self.assertEqual(window.selected, 2)
+        self.assertEqual(window.video.loads[-1], '/two')
+        result = {}
+
+        def swap_and_accept():
+            dialog = self.app.activeModalWidget()
+            result['dialog'] = dialog
+            if isinstance(dialog, SetupDialog):
+                try:
+                    result['selected_row'] = dialog.table.currentRow()
+                    result['swapped'] = dialog.spreadsheet_drop([1], 0, 'swap')
+                finally:
+                    dialog.accept()
+            elif dialog is not None:
+                dialog.close()
+
+        QTimer.singleShot(0, swap_and_accept)
+        window.open_setup()
+        self.assertIsInstance(result.get('dialog'), SetupDialog)
+        self.assertEqual(result.get('selected_row'), 1)
+        self.assertTrue(result.get('swapped'))
+        saved = self.store.load()
+        self.assertEqual([(c.number, c.name, c.source) for c in saved.channels],
+                         [(1, 'Two', '/two'), (2, 'One', '/one')])
+        self.assertEqual(saved.last_channel, 1)
+        self.assertNotIn('_channel_number_map', self.store.path.read_text())
+        self.assertEqual(window.selected, 1)
+        self.assertEqual(window.video.loads[-1], '/two')
+
+        restarted = self.window()
+        self.assertEqual(restarted.selected, 1)
+        self.assertEqual(restarted.video.loads[-1], '/two')
+
+    def test_real_setup_number_edit_tracks_playing_channel(self):
+        channels = (Channel(1, 'One', 'file', '/one'), Channel(2, 'Two', 'file', '/two'))
+        self.store.save(Settings(False, 2, channels))
+        window = self.window()
+        window.show()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        self.assertEqual(window.selected, 2)
+        self.assertEqual(window.video.loads, ['/two'])
+        result = {}
+
+        def edit_and_accept():
+            dialog = self.app.activeModalWidget()
+            result['dialog'] = dialog
+            if isinstance(dialog, SetupDialog):
+                try:
+                    result['selected_row'] = dialog.table.currentRow()
+                    item = dialog.table.item(1, 0)
+                    assert item is not None
+                    item.setText('4')
+                finally:
+                    dialog.accept()
+            elif dialog is not None:
+                dialog.close()
+
+        QTimer.singleShot(0, edit_and_accept)
+        window.open_setup()
+        self.assertIsInstance(result.get('dialog'), SetupDialog)
+        self.assertEqual(result.get('selected_row'), 1)
+        saved = self.store.load()
+        self.assertEqual([(c.number, c.name, c.source) for c in saved.channels],
+                         [(1, 'One', '/one'), (4, 'Two', '/two')])
+        self.assertEqual(saved.last_channel, 4)
+        self.assertNotIn('_channel_number_map', self.store.path.read_text())
+        self.assertEqual(window.selected, 4)
+        self.assertEqual(window.video.loads[-1], '/two')
+
+    def test_setup_number_map_deleted_selection_falls_back(self):
+        self.store.save(Settings(False, 2, (Channel(1, 'One', 'file', '/one'),
+                                             Channel(2, 'Two', 'file', '/two'))))
+        window = self.window()
+        with patch('main.SetupDialog') as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = {
+                'fullscreen': False, 'last_channel': 2,
+                'channels': [{'number': 1, 'name': 'One', 'type': 'file', 'source': '/one'},
+                             {'number': 2, 'name': 'Replacement', 'type': 'file', 'source': '/replacement'}],
+                '_channel_number_map': {2: None}}
+            window.open_setup()
+        self.assertEqual(window.selected, 1)
+
+    def test_setup_deleting_watched_channel_selects_next_playable_and_wraps(self):
+        channels = (Channel(1, 'One', 'file', '/one'), Channel(2, 'Two', 'file', '/two'),
+                    Channel(3, 'Inactive', 'file', '/three', active=False),
+                    Channel(4, 'Blank', 'file', ''), Channel(6, 'Six', 'file', '/six'))
+        for deleted, expected in ((2, 6), (6, 1)):
+            with self.subTest(deleted=deleted):
+                self.store.save(Settings(False, deleted, channels))
+                window = self.window()
+                window.show()
+                result = {}
+
+                def delete_and_accept(result=result):
+                    dialog = self.app.activeModalWidget()
+                    if isinstance(dialog, SetupDialog):
+                        try:
+                            result['row'] = dialog.table.currentRow()
+                            with patch('setup_ui.dialog.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):
+                                dialog.delete_channel()
+                        finally:
+                            dialog.accept()
+
+                QTimer.singleShot(0, delete_and_accept)
+                window.open_setup()
+                self.assertEqual(result['row'], deleted - 1)
+                self.assertEqual(window.selected, expected)
+                self.assertEqual(self.store.load().last_channel, expected)
+                self.assertEqual(window.video.loads[-1], '/six' if expected == 6 else '/one')
+                window.close()
+
     def test_inactive_selection_and_navigation(self):
         self.store.save(Settings(False, 2, (Channel(1, 'One', 'file', '/one'),
                                                Channel(2, 'Inactive', 'file', '/two', active=False),
@@ -463,6 +773,38 @@ class AppTests(app_test_support.AppTestCase):
         window = self.window()
         self.assertFalse(hasattr(window.video, 'isValid'))
         self.assertEqual(window.video.loads, ['/one'])
+
+    def test_setup_receives_current_channel_without_changing_playback_or_settings(self):
+        channels = (Channel(1, 'One', 'file', '/one'),
+                    Channel(410, 'Two', 'file', '/two'))
+        for state in ('loading', 'playing', 'handoff', 'offline', 'no_player'):
+            with self.subTest(state=state):
+                self.store.save(Settings(False, 410, channels))
+                window = self.window()
+                if state != 'loading':
+                    window.video.handoff.status = ('loaded', None)
+                    window.tick()
+                if state == 'handoff':
+                    window.select(1)
+                elif state == 'offline':
+                    window.show_offline(channels[1], reason='test')
+                    window.tick()
+                    window.video.handoff.status = ('loaded', None)
+                    window.tick()
+                elif state == 'no_player':
+                    window.video.stop()
+                current = window.video.current
+                loads = list(window.video.loads)
+                settings = self.store.load()
+                with patch('main.SetupDialog') as dialog:
+                    dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+                    window.open_setup()
+                self.assertEqual(dialog.call_args.kwargs['current_channel_number'],
+                                 1 if state == 'handoff' else 410)
+                self.assertIs(window.video.current, current)
+                self.assertEqual(window.video.loads, loads)
+                self.assertEqual(self.store.load(), settings)
+                window.close()
 
     def test_navigation_canceled_by_setup_and_exit(self):
         self.store.save(Settings(False, 1, (Channel(1, 'One', 'file', '/one'),

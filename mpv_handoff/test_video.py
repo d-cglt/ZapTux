@@ -247,7 +247,7 @@ class RealMpvTests(unittest.TestCase):
         self.wait(lambda: time.monotonic() >= end, timeout=4)
         self.assertIs(self.widget.current, current)
         self.assertEqual(self.widget.status[0], 'loaded')
-        self.assertIsNone(current.process.poll())
+        self.assertFalse(current.exited())
         self.assertGreater(len(self.frames), 15)
         self.assertGreater(len(set(self.frames)), 2)
         self.widget.load_file(video)
@@ -477,7 +477,7 @@ class RealMpvTests(unittest.TestCase):
         target = 4999 % 101
         self.wait(lambda: player.volume is not None and float(player.volume) == target)
         self.assertIs(self.widget.current, player)
-        self.assertIsNone(player.process.poll())
+        self.assertFalse(player.exited())
         self.assertEqual(self.widget.status[0], 'loaded')
 
     def test_volume_change_during_unmute_and_cancel_restores_old(self):
@@ -513,7 +513,7 @@ class RealMpvTests(unittest.TestCase):
             self.assertEqual(old.mute, 'yes')
             assert self.widget.current is not None
             self.assertEqual(self.widget.current.mute, 'no')
-            self.wait(lambda: old.process.poll() is not None)
+            self.wait(lambda: old.process.returncode is not None)
         finally:
             os.unlink(fifo)
 
@@ -527,7 +527,7 @@ class RealMpvTests(unittest.TestCase):
         self.assertTrue(self.widget.cancel_pending())
         self.assertIsNotNone(self.widget.restore_after)
         self.wait(lambda: self.widget.restore_after is None)
-        self.assertIsNotNone(pending.process.poll())
+        self.assertIsNotNone(pending.process.returncode)
         self.wait(lambda: old.mute == 'no')
         self.assertIs(self.widget.current, old)
 
@@ -541,7 +541,7 @@ class RealMpvTests(unittest.TestCase):
         self.assertIsNone(self.widget.current)
         self.assertIsNone(self.widget.pending)
         self.assertIsNone(self.widget.restore_after)
-        self.wait(lambda: old.process.poll() is not None and pending.process.poll() is not None)
+        self.wait(lambda: old.process.returncode is not None and pending.process.returncode is not None)
         self.wait(lambda: not self.widget.retired)
         self.assertIsNone(self.widget.current)
 
@@ -561,7 +561,7 @@ class RealMpvTests(unittest.TestCase):
             self.widget.load_file(self.video)
             self.wait(lambda: self.widget.status[0] == 'loaded')
             self.assertIsNot(self.widget.current, old)
-            self.wait(lambda: all(p.process.poll() is not None for p in workers))
+            self.wait(lambda: all(p.process.returncode is not None for p in workers))
         finally:
             os.unlink(fifo)
 
@@ -825,7 +825,8 @@ class RealMpvTests(unittest.TestCase):
 
         player = MagicMock()
         player.process.pid = 123
-        player.process.poll.return_value = -9
+        player.exited.return_value = True
+        player.exit_code = -9
         player.retiring = False
         player.events.return_value = iter(())
         player.volume_sent = self.widget.volume
@@ -841,11 +842,17 @@ class RealMpvTests(unittest.TestCase):
         player = Player.__new__(Player)
         player.process = MagicMock()
         player.process.pid = 123
-        player.process.returncode = -9
-        player.process.poll.side_effect = [None, None, -9, -9]
+        player.process.returncode = None
+        def poll():
+            player.process.returncode = -9
+            return -9
+        player.process.poll.side_effect = poll
         player.kill_at = 0
         player.resources = MagicMock()
-        with patch('video.os.killpg') as kill, self.assertLogs('zaptux.audio', level='INFO') as captured:
+        event = MagicMock(si_status=9, si_code=os.CLD_KILLED)
+        with (patch('video.os.killpg') as kill,
+              patch('video.os.waitid', side_effect=[None, None, event, event]),
+              self.assertLogs('zaptux.audio', level='INFO') as captured):
             self.assertFalse(player.reap())
             self.assertTrue(player.reap())
         self.assertEqual(kill.call_count, 2)
@@ -877,7 +884,7 @@ class RealMpvTests(unittest.TestCase):
         self.wait(lambda: self.widget.status[0] == 'error')
         self.assertIn('IPC size limit', str(self.widget.status[1]))
         self.assertIsNone(self.widget.current)
-        self.wait(lambda: old.process.poll() is not None)
+        self.wait(lambda: old.process.returncode is not None)
 
     def test_preserve_current_on_startup_error_and_timeout(self):
         old = self.ready()
@@ -902,8 +909,8 @@ class RealMpvTests(unittest.TestCase):
             self.assertEqual(self.widget.status, ('timeout', None))
             self.assertIs(self.widget.current, old)
             self.assertIsNone(self.widget.pending)
-            self.wait(lambda: pending.process.poll() is not None)
-            self.assertIsNone(old.process.poll())
+            self.wait(lambda: pending.process.returncode is not None)
+            self.assertFalse(old.exited())
             self.assertEqual(old.mute, 'no')
         finally:
             os.unlink(fifo)
@@ -915,7 +922,7 @@ class RealMpvTests(unittest.TestCase):
         self.wait(lambda: self.widget.status[0] == 'error')
         self.assertIs(self.widget.current, old)
         self.assertIsNone(self.widget.pending)
-        self.assertIsNone(old.process.poll())
+        self.assertFalse(old.exited())
         self.assertEqual(old.mute, 'no')
 
     def test_preserve_timeout_during_muting_restores_audio(self):
@@ -929,7 +936,7 @@ class RealMpvTests(unittest.TestCase):
         self.assertEqual(self.widget.status, ('timeout', None))
         self.assertIs(self.widget.current, old)
         self.assertIsNone(self.widget.pending)
-        self.wait(lambda: pending.process.poll() is not None)
+        self.wait(lambda: pending.process.returncode is not None)
         self.wait(lambda: old.mute == 'no')
 
     def test_preserve_failure_during_unmute_reaps_before_restoring_audio(self):
@@ -946,7 +953,7 @@ class RealMpvTests(unittest.TestCase):
         self.assertIsNotNone(self.widget.restore_after)
         self.assertEqual(old.mute, 'yes')
         self.wait(lambda: self.widget.restore_after is None)
-        self.assertIsNotNone(pending.process.poll())
+        self.assertIsNotNone(pending.process.returncode)
         self.wait(lambda: old.mute == 'no')
         self.assertEqual(self.widget.status, ('error', 'incoming failed'))
 
@@ -958,14 +965,14 @@ class RealMpvTests(unittest.TestCase):
         self.widget.load_file('x' * 40000)
         self.wait(lambda: self.widget.status[0] == 'error')
         self.assertIsNone(self.widget.current)
-        self.wait(lambda: old.process.poll() is not None)
+        self.wait(lambda: old.process.returncode is not None)
 
     def test_failure_timeout_retire_previous_and_cancel_keeps_previous(self):
         old = self.ready()
         self.widget.load_file(str(Path(self.tmp.name) / 'missing'))
         self.wait(lambda: self.widget.status[0] == 'error')
         self.assertIsNone(self.widget.current)
-        self.wait(lambda: old.process.poll() is not None)
+        self.wait(lambda: old.process.returncode is not None)
         old = self.ready()
         fifo = str(Path(self.tmp.name) / 'blocked')
         os.mkfifo(fifo)
@@ -975,16 +982,16 @@ class RealMpvTests(unittest.TestCase):
             blocked = self.widget.pending
             assert blocked is not None
             self.wait(lambda: self.widget.status[0] == 'timeout')
-            self.wait(lambda: blocked.process.poll() is not None)
+            self.wait(lambda: blocked.process.returncode is not None)
             self.assertIsNone(self.widget.current)
-            self.wait(lambda: old.process.poll() is not None)
+            self.wait(lambda: old.process.returncode is not None)
             old = self.ready()
             self.widget.load_file(fifo)
             self.wait(lambda: self.widget.pending is not None)
             pending = self.widget.pending
             assert pending is not None
             self.assertTrue(self.widget.cancel_pending())
-            self.wait(lambda: pending.process.poll() is not None)
+            self.wait(lambda: pending.process.returncode is not None)
             self.assertIs(self.widget.current, old)
         finally:
             os.unlink(fifo)

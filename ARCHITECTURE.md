@@ -1,43 +1,23 @@
 # ZapTux architecture
 
-ZapTux is an experimental Linux desktop virtual TV built with Python, PySide6 and libmpv. The integrated application uses process-isolated playback; the separate OpenGL prototype is a development experiment, not the current backend. See [ROADMAP.md](ROADMAP.md) for outstanding work and verification.
+ZapTux is an experimental Linux virtual TV built with Python, PySide6 and libmpv. Qt owns the interface and event loop; settings are stored as JSON, with no server or database. The integrated app uses process-isolated playback; the separate OpenGL prototype is not its backend. See [ROADMAP.md](ROADMAP.md) for unresolved work and verification.
 
-## Components
+## Components and playback
 
-| Component | Responsibility |
-| --- | --- |
-| Application and viewer (`app/`) | Coordinate selection, playback, window state, the channel banner and shutdown. |
-| Channels (`channels/`) | Validate and navigate numbered channels; inactive channels are skipped. |
-| Setup (`setup_ui/`) | Edit channels and settings, import or export channel lists, and save validated changes. |
-| Playback (`mpv_handoff/`) | Run libmpv players in separate subprocesses and deliver video frames to Qt. |
-| Virtual TV (`virtual_tv/`) | Discover and schedule local-folder and supported YouTube playlist or uploads sessions. |
-| Packaging (`packaging/`) | Build and check the local AppImage and track distribution review. |
+- `app/` coordinates the viewer, selection, playback and shutdown; `channels/` validates and navigates numbered channels; `setup_ui/` edits settings and channel lists.
+- `mpv_handoff/` runs libmpv players in worker subprocesses, rendering software frames into shared memory for Qt to paint. `virtual_tv/` discovers and schedules local folders and supported YouTube playlists or uploads. `packaging/` builds and reviews AppImage candidates.
+- Files and streams are attempted directly; virtual-TV sources use discovery (`ffprobe` for folders, `yt-dlp` for YouTube). Importing an M3U channel list is not generic playlist playback, which is not yet supported; HLS URLs are streams.
 
-Qt owns the interface and event loop. There is no server, user account or database. JSON stores settings; virtual-TV sessions provide experimental scheduling without a separate service.
+During handoff the previous player stays active where possible until the incoming player is loaded and has rendered a frame; audio is coordinated before the old player is retired. Direct YouTube `/live` URL channels race direct mpv against Streamlink: the first candidate ready for handoff wins, the loser is retired, and handoff errors are terminal. Up to five rounds run, with three seconds between failed rounds and a 60-second timeout per round including capacity waits; at least three workers are required. Other direct URLs and virtual-TV sources do not use this race. Source launches can discover a local Streamlink stage; a new AppImage passed host package checks, but real desktop race playback remains unverified. See [app/README.md](app/README.md) for behavior and historical evidence.
 
-## Playback and sources
-
-Direct files and streams are attempted with libmpv. Supported YouTube playlists and channel uploads, and local folders, use virtual-TV sessions; explicit YouTube live URLs are attempted directly. Folder discovery uses `ffprobe`; YouTube discovery uses `yt-dlp` and may require a JavaScript runtime. Importing an M3U channel list is not generic playlist playback. Generic local and remote playlist playback is not yet supported; HLS URLs are treated as streams.
-
-Each playback attempt runs a libmpv core in its own subprocess. The worker renders software frames into shared memory; Qt paints the latest frame and its overlays. The default frame size is 1280 × 720; 1080p, 1440p and 2160p YouTube preferences use matching 16:9 render frames. Frames do not adapt to the display while playing. See [mpv_handoff/README.md](mpv_handoff/README.md) for IPC, resource limits and limitations.
-
-During a channel change, the previous player remains active while the incoming player loads. After a loaded event and rendered frame, the backend coordinates mute and unmute before displaying the new player and retiring the old one. A failed or timed-out selection normally shows offline static and hiss when available; some transitions explicitly preserve the current player. Offline virtual channels periodically retry discovery. Shutdown and player retirement are asynchronous.
-
-Process limits and cancellation reduce overlap, but do not guarantee cleanup of stuck processes or detached resolver descendants. Audible handoff timing, real network failures, sustained rendering performance and shutdown under stress need further verification. Source URLs may be exposed to extractors or external services; playback is not a security sandbox.
+Retirement and shutdown are asynchronous. Process limits, cancellation and exclusive worker reaping reduce overlap but do not guarantee cleanup after abrupt GUI death, of stuck processes or of detached resolver descendants. Playback is not a security sandbox; external tools and services can see source URLs. Network failures, audible handoff and cleanup under stress need further verification. Frames default to 1280 × 720, with larger frames for corresponding YouTube quality preferences; they do not dynamically adapt to the physical display. See [mpv_handoff/README.md](mpv_handoff/README.md).
 
 ## Configuration and interface
 
-Settings are saved as `settings.json` under Qt's per-user `AppConfigLocation` for ZapTux. Writes are validated and atomic; malformed or unreadable settings are not automatically overwritten and currently require manual repair or relocation. Session and discovery caches can contain URLs, local paths and titles in plaintext. See [app/README.md](app/README.md) for cache and session details.
+Settings are validated and atomically saved under Qt's per-user `AppConfigLocation`; unreadable or malformed settings require manual repair or relocation rather than automatic overwrite. Setup edits a working copy and applies it on save. Session and discovery caches can contain URLs, local paths and titles in plaintext; [app/README.md](app/README.md) describes their limitations.
 
-The viewer supports fullscreen and windowed modes, a channel banner, volume and navigation controls. Setup edits a working copy and applies changes on save. Numeric channel entry is not implemented. See [README.md](README.md) for controls and supported sources.
+The viewer provides fullscreen, volume, navigation and a channel banner. Number keys, including the keypad, preview digits and select an active channel with a source one second after the last digit; invalid numbers do not select a channel. F2 selects a random playable channel. Desktop verification of these recent controls remains pending.
 
-## Development and distribution constraints
+## Distribution and verification
 
-- Keep modules focused and document non-obvious decisions; address errors and warnings rather than concealing them.
-- ZapTux's own code is MIT licensed; third-party components have separate terms.
-- Review dependency versions, transitive components, notices and source obligations before distribution. The user-supplied logo's provenance and license also need verification.
-- The local AppImage is host-derived, not a general Linux compatibility or distribution-compliance claim. See [packaging/BUILDING.txt](packaging/BUILDING.txt) and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
-
-## Verification
-
-Use unit tests for channels, configuration and scheduling; integration tests for handoff, failures, retries and shutdown; and graphical Linux tests for playback, sound, resizing, fullscreen and focus. Qt's offscreen backend cannot verify the OpenGL prototype or replace desktop testing. Clean-system installation, native display backends and production-grade cleanup remain open; see [ROADMAP.md](ROADMAP.md) for current results.
+ZapTux's code is MIT licensed; dependencies and assets have separate terms. The existing AppImage is host-derived, not proof of broad Linux compatibility. Clean-system installation, native display backends, graphical behavior and production-grade cleanup remain open. The Streamlink-enabled candidate passed host package checks but has not been audited; exact-artifact dependency, source, notice, asset-rights and licensing obligations remain unresolved. See [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md) for historical candidate-specific evidence, not distribution clearance.
