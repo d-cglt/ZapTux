@@ -1,6 +1,6 @@
 # Roadmap
 
-Version **0.0.2 beta** uses the Ubuntu-baseline AppImage identified below. Container and VM checks passed within the stated scope; native-desktop validation and dependency, source, license and privacy review remain open. Further review has been postponed for the private release. For implementation and historical observations, see [app/README.md](app/README.md), [mpv_handoff/README.md](mpv_handoff/README.md) and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+Version **0.0.2 beta is published** in the private GitHub repository using the Ubuntu-baseline AppImage identified below (tag `0.0.2`, commit `ac3cece`). Container and VM checks passed within the stated scope; native-desktop validation and dependency, source, license and privacy review remain open. Further review has been postponed for the private release. For implementation and historical observations, see [app/README.md](app/README.md), [mpv_handoff/README.md](mpv_handoff/README.md) and [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 
 ## Playback and reliability
 
