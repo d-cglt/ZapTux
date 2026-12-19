@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import functools
 import hashlib
 import http.server
@@ -14,6 +16,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from frame_config import FRAME_STORAGE
 from PySide6.QtWidgets import QApplication
 from video import Player, VideoWidget
 
@@ -116,6 +119,204 @@ class RealMpvTests(unittest.TestCase):
         self.wait(lambda: self.widget.current is not incoming and self.widget.status[0] == 'loaded')
         assert self.widget.current is not None and self.widget.current.image is not None
         self.assertEqual((self.widget.current.image.width(), self.widget.current.image.height()), (320, 180))
+
+    def test_real_dynamic_resize_keeps_worker_and_frames_moving(self):
+        widget = VideoWidget(audio='null', frame_size=(320, 180), dynamic_resize=True)
+        widget.resize(320, 180)
+        widget.show()
+        try:
+            widget.load_file(self.video)
+            self.wait(lambda: widget.status[0] == 'loaded')
+            player = widget.current
+            assert player is not None
+            pid = player.process.pid
+            for width, height in ((640, 360), (240, 240), (480, 270)):
+                widget.resize(width, height)
+                self.wait(lambda width=width, height=height: player.image is not None and
+                          (player.image.width(), player.image.height()) == (width, height))
+                self.assertIs(widget.current, player)
+                self.assertEqual(player.process.pid, pid)
+                assert player.image is not None
+                before = bytes(player.image.constBits())
+                self.wait(lambda before=before: player.image is not None and bytes(player.image.constBits()) != before)
+            widget.load_file(self.video, frame_size=(160, 90))
+            self.wait(lambda: widget.current is not player and widget.status[0] == 'loaded')
+            fixed = widget.current
+            assert fixed is not None
+            widget.resize(500, 300)
+            self.wait(lambda: widget.frame_size == (500, 300))
+            self.assertEqual((fixed.width, fixed.height), (160, 90))
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_dynamic_resize_during_real_handoff_and_future_load(self):
+        widget = VideoWidget(audio='null', frame_size=(320, 180), dynamic_resize=True)
+        widget.resize(320, 180)
+        widget.show()
+        try:
+            widget.load_file(self.video)
+            self.wait(lambda: widget.status[0] == 'loaded')
+            old = widget.current
+            widget.load_file(self.video)
+            self.wait(lambda: widget.pending is not None)
+            incoming = widget.pending
+            assert incoming is not None
+            widget.resize(600, 400)
+            self.wait(lambda: widget.frame_size == (600, 400))
+            self.wait(lambda: widget.current is incoming and widget.status[0] == 'loaded')
+            self.wait(lambda: incoming.image is not None and
+                      (incoming.image.width(), incoming.image.height()) == (600, 400))
+            self.assertIsNot(old, incoming)
+            widget.load_file(self.video)
+            self.wait(lambda: widget.current is not incoming and widget.status[0] == 'loaded')
+            assert widget.current is not None
+            self.assertEqual((widget.current.width, widget.current.height), (600, 400))
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_resize_retries_when_frame_storage_is_locked(self):
+        widget = VideoWidget(audio='null', frame_size=(320, 180), dynamic_resize=True)
+        widget.resize(320, 180)
+        widget.show()
+        lock_fd = None
+        try:
+            widget.load_file(self.video)
+            self.wait(lambda: widget.status[0] == 'loaded')
+            player = widget.current
+            assert player is not None
+            lock_fd = os.open(f'/proc/self/fd/{player.file.fileno()}', os.O_RDWR)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            widget.resize(400, 300)
+            self.wait(lambda: player.resize_sent == (400, 300))
+            self.assertEqual((player.width, player.height), (320, 180))
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            self.wait(lambda: (player.width, player.height) == (400, 300))
+            self.assertIs(widget.current, player)
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_frame_storage_reservation_precedes_worker_launch(self):
+        calls = []
+        reserve = os.posix_fallocate
+        def allocate(fd, offset, length):
+            calls.append(('reserve', offset, length))
+            reserve(fd, offset, length)
+        def launch(args, **kwargs):
+            self.assertEqual(calls, [('reserve', 0, FRAME_STORAGE)])
+            stat = os.fstat(kwargs['pass_fds'][1])
+            self.assertEqual(stat.st_size, FRAME_STORAGE)
+            self.assertGreaterEqual(stat.st_blocks * 512, FRAME_STORAGE)
+            calls.append(('launch',))
+            return MagicMock()
+        with patch('video.os.posix_fallocate', side_effect=allocate), \
+             patch('video.subprocess.Popen', side_effect=launch):
+            player = Player(self.video, 'null', (1, 1))
+            player.resources.close()
+        self.assertEqual(calls[-1], ('launch',))
+
+    def test_reservation_failure_closes_file_and_never_starts_worker(self):
+        make_file = tempfile.TemporaryFile
+        for error in (errno.ENOSPC, errno.EOPNOTSUPP):
+            with self.subTest(errno=error):
+                files = []
+                def create_file(files=files):
+                    file = make_file()
+                    files.append(file)
+                    return file
+                with patch('video.tempfile.TemporaryFile', side_effect=create_file), \
+                     patch('video.os.posix_fallocate', side_effect=OSError(error, 'failure')), \
+                     patch('video.subprocess.Popen') as launch, \
+                     self.assertRaisesRegex(OSError, 'unable to reserve frame storage') as caught:
+                    Player(self.video, 'null')
+                self.assertEqual(caught.exception.errno, error)
+                launch.assert_not_called()
+                self.assertTrue(files[0].closed)
+
+    def test_unavailable_reservation_fails_without_launch(self):
+        with patch('video.os.posix_fallocate', None), patch('video.subprocess.Popen') as launch, \
+             self.assertRaisesRegex(OSError, 'reservation is unavailable') as caught:
+            Player(self.video, 'null')
+        self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+        launch.assert_not_called()
+
+    def test_reservation_failure_preserves_current_when_requested(self):
+        old = self.ready()
+        with patch('video.os.posix_fallocate', side_effect=OSError(errno.ENOSPC, 'full')):
+            self.widget.load_file(self.video, preserve_current_on_failure=True)
+            self.wait(lambda: self.widget.status[0] == 'error')
+        self.assertIs(self.widget.current, old)
+        self.assertFalse(old.retiring)
+        self.assertIsNone(self.widget.pending)
+        detail = self.widget.status[1]
+        assert isinstance(detail, str)
+        self.assertIn('unable to reserve frame storage', detail)
+
+    def test_resize_backpressure_coalesces_latest(self):
+        player = Player(self.video, 'null', (160, 90))
+        try:
+            with patch.object(player, 'send', side_effect=[BlockingIOError(), None]) as send:
+                player.request_resize((300, 200))
+                player.flush_resize()
+                self.assertEqual(player.resize_sent, (160, 90))
+                player.request_resize((400, 250))
+                player.flush_resize()
+                self.assertEqual(player.resize_sent, (400, 250))
+                self.assertEqual(send.call_args.kwargs['frame_size'], (400, 250))
+        finally:
+            player.retire()
+            self.wait(player.reap, 5)
+
+    def test_physical_size_is_debounced_and_bounded(self):
+        widget = VideoWidget(dynamic_resize=True)
+        widget.resize(3000, 2000)
+        widget.show()
+        try:
+            with patch.object(widget, 'devicePixelRatioF', return_value=2.0):
+                widget._update_dynamic_size()
+                self.assertEqual(widget.frame_size, (1280, 720))
+                widget._size_changed_at -= 1
+                widget._update_dynamic_size()
+                width, height = widget.frame_size
+                self.assertLessEqual(max(width, height), 3840)
+                self.assertLessEqual(width * height, 3840 * 2160)
+                self.assertAlmostEqual(width / height, 1.5, places=2)
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_dynamic_size_updates_waiting_race_and_active_players(self):
+        widget = VideoWidget(audio='null', dynamic_resize=True)
+        widget.resize(300, 200)
+        widget.show()
+        try:
+            widget.load_file(self.video)
+            current, pending, candidate = MagicMock(), MagicMock(), MagicMock()
+            for player in (current, pending, candidate):
+                player.dynamic = True
+            widget.current, widget.pending = current, pending
+            widget.race_players = {'direct': (candidate, object())}
+            widget.race_options = (self.video, 10, (1280, 720), 0)
+            widget._race_dynamic = True
+            widget._update_dynamic_size()
+            widget._size_changed_at -= 1
+            widget._update_dynamic_size()
+            assert widget.waiting is not None
+            self.assertEqual(widget.waiting[3], (300, 200))
+            self.assertEqual(widget.race_options[2], (300, 200))
+            for player in (current, pending, candidate):
+                player.request_resize.assert_called_once_with((300, 200))
+            widget.waiting = None
+            widget.current = widget.pending = None
+            widget.race_players = {}
+            widget.race_options = None
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
 
     def test_non_widescreen_source_is_letterboxed_without_stretching(self):
         video = str(Path(self.tmp.name) / 'four-three.mkv')

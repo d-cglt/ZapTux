@@ -1,4 +1,5 @@
 """Experimental Qt widget backed by one disposable libmpv subprocess per load."""
+import errno
 import fcntl
 import json
 import logging
@@ -7,6 +8,7 @@ import mmap
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,11 +23,11 @@ from PySide6.QtWidgets import QWidget
 
 if __package__:
     from .diagnostics import EXTRACTOR_CLASSES
-    from .frame_config import DEFAULT_FRAME_SIZE, frame_dimensions
+    from .frame_config import DEFAULT_FRAME_SIZE, FRAME_HEADER, FRAME_STORAGE, MAX_DIMENSION, MAX_PIXELS, frame_dimensions
     from .live_race import LiveRace
 else:
     from diagnostics import EXTRACTOR_CLASSES
-    from frame_config import DEFAULT_FRAME_SIZE, frame_dimensions
+    from frame_config import DEFAULT_FRAME_SIZE, FRAME_HEADER, FRAME_STORAGE, MAX_DIMENSION, MAX_PIXELS, frame_dimensions
     from live_race import LiveRace
 
 log = logging.getLogger('zaptux.audio')
@@ -41,7 +43,7 @@ def validate_youtube_max_height(value):
 class Player:
     def __init__(self, source, audio, frame_size=DEFAULT_FRAME_SIZE, *, start_offset: object = 0, loop=False, volume=100, youtube_max_height: object = 0, transport: object = 'direct'):
         self.width, self.height = frame_dimensions(frame_size)
-        size = self.width * self.height * 4
+        size = FRAME_STORAGE
         if isinstance(start_offset, bool) or not isinstance(start_offset, (int, float)) or not math.isfinite(start_offset) or start_offset < 0:
             raise ValueError('start_offset must be finite and non-negative')
         if not isinstance(loop, bool):
@@ -63,7 +65,15 @@ class Player:
             raise ValueError('source and audio settings exceed the IPC size limit')
         with ExitStack() as cleanup:
             self.file = cleanup.enter_context(tempfile.TemporaryFile())
-            self.file.truncate(size)
+            # Reserve the entire mapping before starting a worker: a sparse mmap
+            # can SIGBUS later when a frame write runs out of backing space.
+            allocate = getattr(os, 'posix_fallocate', None)
+            if allocate is None:
+                raise OSError(errno.ENOTSUP, 'frame storage reservation is unavailable')
+            try:
+                allocate(self.file.fileno(), 0, size)
+            except OSError as exc:
+                raise OSError(exc.errno, 'unable to reserve frame storage') from exc
             self.memory = cleanup.enter_context(mmap.mmap(self.file.fileno(), size))
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             cleanup.callback(parent.close)
@@ -88,6 +98,22 @@ class Player:
         self.retiring = False
         self.kill_at = None
         self.image = None
+        self.dynamic = False
+        self.resize_wanted = (self.width, self.height)
+        self.resize_sent = self.resize_wanted
+        self.frame_pending = False
+
+    def request_resize(self, dimensions):
+        self.resize_wanted = frame_dimensions(dimensions)
+
+    def flush_resize(self):
+        if self.resize_wanted == self.resize_sent:
+            return
+        try:
+            self.send('resize', frame_size=self.resize_wanted)
+        except BlockingIOError:
+            return
+        self.resize_sent = self.resize_wanted
 
     def send(self, kind, **values):
         self.socket.send(json.dumps(dict(kind=kind, **values)).encode())
@@ -108,9 +134,14 @@ class Player:
         except BlockingIOError:
             return None
         try:
-            with memoryview(self.memory) as pixels:
-                image = QImage(pixels, self.width, self.height, self.width * 4,
+            width, height = struct.unpack('=II', self.memory[:FRAME_HEADER])
+            if not width or not height:
+                return None
+            width, height = frame_dimensions((width, height))
+            with memoryview(self.memory)[FRAME_HEADER:FRAME_HEADER + width * height * 4] as pixels:
+                image = QImage(pixels, width, height, width * 4,
                                QImage.Format.Format_RGB32).copy()
+            self.width, self.height = width, height
         finally:
             fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
         # libmpv's bgr0 padding is not alpha; normalize it for translucent composition.
@@ -183,18 +214,29 @@ class Player:
 
 
 class VideoWidget(QWidget):
-    """GUI-thread API for playback; extractor_hint is a best-effort per-load label."""
+    """GUI-thread playback API; dynamic_resize opts into physical-pixel rendering.
+
+    Per-load frame_size overrides remain fixed, even in dynamic mode.
+    extractor_hint is a best-effort per-load label.
+    """
     status_changed = Signal(str, object)
     frame_changed = Signal(QImage)
     shutdown_finished = Signal()
 
-    def __init__(self, parent=None, *, audio='auto', max_processes=3, frame_size=DEFAULT_FRAME_SIZE):
+    def __init__(self, parent=None, *, audio='auto', max_processes=3, frame_size=DEFAULT_FRAME_SIZE, dynamic_resize=False):
         super().__init__(parent)
         if not isinstance(max_processes, int) or isinstance(max_processes, bool) or max_processes < 2:
             raise ValueError('max_processes must be at least 2')
         self.audio, self.max_processes = audio, max_processes
         self.volume = 100
         self.frame_size = frame_dimensions(frame_size)
+        if not isinstance(dynamic_resize, bool):
+            raise TypeError('dynamic_resize must be a bool')
+        self.dynamic_resize = dynamic_resize
+        self._size_observed = None
+        self._size_changed_at = 0
+        self._waiting_dynamic = False
+        self._race_dynamic = False
         self.handoff = self  # familiar status/current surface; not a drop-in app integration
         self.status = ('idle', None)
         self.extractor_hint = None
@@ -241,6 +283,7 @@ class VideoWidget(QWidget):
         if not isinstance(loop, bool):
             raise TypeError('loop must be a bool')
         validate_youtube_max_height(youtube_max_height)
+        dynamic = self.dynamic_resize and frame_size is None
         frame_size = frame_dimensions(self.frame_size if frame_size is None else frame_size)
         path = os.fsdecode(os.fspath(path))
         self._cancel_pending('superseded')
@@ -250,6 +293,7 @@ class VideoWidget(QWidget):
         self.started_at = time.monotonic()
         self.deadline = self.started_at + timeout
         self.waiting = (path, start_offset, loop, frame_size, youtube_max_height)
+        self._waiting_dynamic = dynamic
         self.preserve_current_on_failure = preserve_current_on_failure
         self.phase = 'loading'
         self._status('loading')
@@ -265,6 +309,7 @@ class VideoWidget(QWidget):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('timeout must be finite and positive')
         validate_youtube_max_height(youtube_max_height)
+        dynamic = self.dynamic_resize and frame_size is None
         size = frame_dimensions(self.frame_size if frame_size is None else frame_size)
         path = os.fsdecode(os.fspath(path))
         generation = self.generation
@@ -280,6 +325,7 @@ class VideoWidget(QWidget):
         self.race_started = set()
         self.race_frames = set()
         self.race_options = (path, timeout, size, youtube_max_height)
+        self._race_dynamic = dynamic
         self.race_deadline = self.started_at + timeout
         self.race_failure = None
         self.preserve_current_on_failure = True
@@ -343,6 +389,7 @@ class VideoWidget(QWidget):
                     if name != 'direct':
                         options['transport'] = name
                     player = Player(path, self.audio, size, volume=self.volume, **options)
+                    player.dynamic = self._race_dynamic
                     self.race_players[name] = (player, attempt)
                 except Exception as exc:  # noqa: BLE001 - either startup may fail independently
                     self._race_fail(name, attempt, now, 'error', str(exc), 'startup_failure')
@@ -380,6 +427,8 @@ class VideoWidget(QWidget):
                 if name not in self.race_players:
                     continue
                 self._flush_volume(player)
+                if player.dynamic is True:
+                    player.flush_resize()
                 if name in self.race_frames:
                     image = player.frame()
                     if image is not None:
@@ -559,7 +608,34 @@ class VideoWidget(QWidget):
             self._stop(category)
         self._status(state, detail)
 
+    def _update_dynamic_size(self):
+        if not self.dynamic_resize or not self.isVisible():
+            return
+        ratio = self.devicePixelRatioF()
+        width, height = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+        scale = min(1.0, MAX_DIMENSION / width, MAX_DIMENSION / height,
+                    math.sqrt(MAX_PIXELS / (width * height)))
+        dimensions = (max(1, int(width * scale)), max(1, int(height * scale)))
+        now = time.monotonic()
+        if dimensions != self._size_observed:
+            self._size_observed, self._size_changed_at = dimensions, now
+            return
+        if now - self._size_changed_at < 0.1 or dimensions == self.frame_size:
+            return
+        self.frame_size = dimensions
+        if self.waiting is not None and self._waiting_dynamic:
+            path, offset, loop, _, height = self.waiting
+            self.waiting = (path, offset, loop, dimensions, height)
+        if self.race_options is not None and self._race_dynamic:
+            path, timeout, _, height = self.race_options
+            self.race_options = (path, timeout, dimensions, height)
+        players = [self.current, self.pending] + [p for p, _ in self.race_players.values()]
+        for player in players:
+            if player is not None and player.dynamic is True:
+                player.request_resize(dimensions)
+
     def _tick(self):
+        self._update_dynamic_size()
         reaped = [p for p in self.retired if p.reap()]
         self.retired = [p for p in self.retired if p not in reaped]
         if self.restore_after and self.restore_after[0] in reaped:
@@ -582,6 +658,7 @@ class VideoWidget(QWidget):
                 options = {'youtube_max_height': youtube_max_height} if youtube_max_height else {}
                 self.pending = Player(path, self.audio, frame_size, start_offset=start_offset,
                                       loop=loop, volume=self.volume, **options)
+                self.pending.dynamic = self._waiting_dynamic
 
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 self._fail('error', str(exc), category='startup_failure')
@@ -591,7 +668,7 @@ class VideoWidget(QWidget):
             if not player or (player is not self.current and player is not self.pending):
                 continue
             try:
-                frame_available = False
+                frame_available = player.frame_pending is True
                 for event in player.events():
                     kind = event['kind']
                     if kind == 'frame':
@@ -655,8 +732,11 @@ class VideoWidget(QWidget):
                             self.update()
                 if not player.retiring:
                     self._flush_volume(player)
+                    if player.dynamic is True:
+                        player.flush_resize()
                 if frame_available and not player.retiring:
                     image = player.frame()
+                    player.frame_pending = image is None
                     if image is not None:
                         player.has_frame = True
                         if player is self.current:

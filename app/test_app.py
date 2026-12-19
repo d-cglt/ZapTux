@@ -32,15 +32,14 @@ class AppTests(app_test_support.AppTestCase):
         window.select(3)
         self.assertEqual(window.video.load_options[-1], {})
 
-    def test_high_resolution_youtube_uses_matching_render_frame(self):
-        for height, frame in ((1080, (1920, 1080)), (1440, (2560, 1440)),
-                              (2160, (3840, 2160))):
+    def test_youtube_quality_does_not_set_render_frame(self):
+        for height in (480, 720, 1080, 1440, 2160):
             with self.subTest(height=height):
                 channel = Channel(1, 'YouTube', 'url', 'https://youtu.be/example')
                 self.store.save(Settings(False, 1, (channel,), youtube_max_height=height))
                 window = self.window()
                 self.assertEqual(window.video.load_options[-1],
-                                 {'timeout': 60, 'youtube_max_height': height, 'frame_size': frame, 'preserve_current_on_failure': True})
+                                 {'timeout': 60, 'youtube_max_height': height, 'preserve_current_on_failure': True})
 
     def test_direct_youtube_live_routing_and_quality(self):
         cases = (('https://www.youtube.com/@station/live', 'live_race'),
@@ -58,7 +57,7 @@ class AppTests(app_test_support.AppTestCase):
                 self.assertEqual(window.video.load_methods[-1], method)
                 if method == 'live_race':
                     self.assertEqual(window.video.load_options[-1],
-                                     {'timeout': 60, 'youtube_max_height': 1080, 'frame_size': (1920, 1080)})
+                                     {'timeout': 60, 'youtube_max_height': 1080})
                 else:
                     self.assertTrue(window.video.load_options[-1]['preserve_current_on_failure'])
 
@@ -76,7 +75,7 @@ class AppTests(app_test_support.AppTestCase):
                 window.tick()
                 old = window.video.current
                 window.select(2)
-                options = {'timeout': 60, 'youtube_max_height': 1080, 'frame_size': (1920, 1080),
+                options = {'timeout': 60, 'youtube_max_height': 1080,
                            'preserve_current_on_failure': True}
                 self.assertEqual(window.video.load_methods[-1], 'file')
                 self.assertEqual(window.video.load_options[-1], options)

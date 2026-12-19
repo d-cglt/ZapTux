@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -77,6 +78,9 @@ from virtual_tv.incremental_session import IncrementalSession
 from virtual_tv.session import LocalDirectoryRecovery, Session
 
 
+DEFAULT_VIDEO_FACTORY = partial(VideoWidget, dynamic_resize=True)
+
+
 class YouTubeSession(IncrementalSession):
     """Playback schedule and its resumable background discovery state."""
 
@@ -112,7 +116,7 @@ class OfflineProbeWorker(QThread):
 class Window(QMainWindow):
     shutdown_finished = Signal()
 
-    def __init__(self, store, video_factory: Callable[..., Any] = VideoWidget, *, cache_path=None):
+    def __init__(self, store, video_factory: Callable[..., Any] = DEFAULT_VIDEO_FACTORY, *, cache_path=None):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.store = store
@@ -614,11 +618,7 @@ class Window(QMainWindow):
             if (parts.scheme.lower() in ('http', 'https') and
                     (parts.hostname or '').lower() in ('youtube.com', 'www.youtube.com',
                     'm.youtube.com', 'music.youtube.com', 'youtu.be', 'www.youtu.be')):
-                height = self.settings.youtube_max_height
-                options = {'youtube_max_height': height}
-                if height >= 1080:
-                    options['frame_size'] = (height * 16 // 9, height)
-                return options
+                return {'youtube_max_height': self.settings.youtube_max_height}
         except ValueError:
             pass
         return {}

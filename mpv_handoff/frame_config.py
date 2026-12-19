@@ -3,6 +3,9 @@
 DEFAULT_FRAME_SIZE = (1280, 720)
 MAX_DIMENSION = 3840
 MAX_PIXELS = 3840 * 2160
+# Two unsigned 32-bit dimensions followed by packed RGB32 pixels.
+FRAME_HEADER = 8
+FRAME_STORAGE = FRAME_HEADER + MAX_PIXELS * 4
 
 
 def frame_dimensions(value):

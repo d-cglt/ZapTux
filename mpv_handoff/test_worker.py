@@ -1,12 +1,18 @@
 import ctypes.util
+import fcntl
 import json
+import os
 import socket
+import struct
 import tempfile
+import threading
+import time
 import unittest
+from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import worker
-from frame_config import DEFAULT_FRAME_SIZE, frame_dimensions
+from frame_config import DEFAULT_FRAME_SIZE, FRAME_HEADER, FRAME_STORAGE, frame_dimensions
 
 
 class ExtractorLogTests(unittest.TestCase):
@@ -72,6 +78,106 @@ class FrameDimensionsTests(unittest.TestCase):
                      (2161, 3840), (True, 1), (1, 2.0), (1,), 'bad'):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 frame_dimensions(size)
+
+
+class RenderContentionTests(unittest.TestCase):
+    def test_locked_frame_is_not_rerendered_and_new_updates_replace_it(self):
+        class FakeCore:
+            def __init__(self):
+                self.handle = 1
+                self.render_context = worker.C.c_void_p()
+                self.callback: Callable[[object], None] | None = None
+                self.loaded = threading.Event()
+                self.renders = []
+
+            def check(self, code):
+                assert code == 0
+
+            def _render_create(self, context, handle, params):
+                worker.C.cast(context, worker.C.POINTER(worker.C.c_void_p))[0] = 1
+                return 0
+
+            def _render_callback(self, context, callback, userdata):
+                self.callback = worker.C.cast(callback, worker.UpdateCallback) if callback else None
+
+            def _render(self, context, params):
+                dimensions = worker.C.cast(params[0].data, worker.C.POINTER(worker.C.c_int * 2)).contents
+                width, height = dimensions
+                value = len(self.renders) + 1
+                worker.C.memset(params[3].data, value, width * height * 4)
+                self.renders.append((width, height))
+                return 0
+
+            def _render_free(self, context):
+                pass
+
+            def _destroy(self, handle):
+                pass
+
+            def load(self, source, request):
+                self.loaded.set()
+
+            def poll_event(self):
+                return None
+
+        def wait_for(predicate):
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                if predicate():
+                    return True
+                time.sleep(0.005)
+            return False
+
+        core = FakeCore()
+        writes = []
+        real_mmap = worker.mmap.mmap
+
+        class RecordingMap:
+            def __init__(self, fd, size):
+                self.mapping = real_mmap(fd, size)
+            def __setitem__(self, key, value):
+                writes.append(key.start)
+                self.mapping[key] = value
+            def close(self):
+                self.mapping.close()
+
+        with tempfile.TemporaryFile() as frames:
+            os.posix_fallocate(frames.fileno(), 0, FRAME_STORAGE)
+            lock_fd = os.open(f'/proc/self/fd/{frames.fileno()}', os.O_RDWR)
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            parent.send(json.dumps({'source': 'source', 'audio': 'null', 'frame_size': [2, 2]}).encode())
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            with patch.object(worker, 'Core', return_value=core), patch.object(worker.mmap, 'mmap', RecordingMap):
+                thread = threading.Thread(target=worker.run, args=(child.detach(), frames.fileno()))
+                thread.start()
+                try:
+                    self.assertTrue(core.loaded.wait(3))
+                    callback = core.callback
+                    assert callback is not None
+                    callback(None)
+                    self.assertTrue(wait_for(lambda: len(core.renders) == 1))
+                    time.sleep(0.1)
+                    self.assertEqual(core.renders, [(2, 2)], 'lock retries must not rerender')
+                    parent.send(json.dumps({'kind': 'resize', 'frame_size': [3, 2]}).encode())
+                    self.assertTrue(wait_for(lambda: len(core.renders) == 2))
+                    callback(None)
+                    self.assertTrue(wait_for(lambda: len(core.renders) == 3))
+                    time.sleep(0.1)
+                    self.assertEqual(core.renders, [(2, 2), (3, 2), (3, 2)])
+                    self.assertEqual(os.pread(frames.fileno(), FRAME_HEADER, 0), b'\0' * FRAME_HEADER)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    self.assertTrue(wait_for(lambda: os.pread(frames.fileno(), FRAME_HEADER, 0) == struct.pack('=II', 3, 2)))
+                    self.assertEqual(os.pread(frames.fileno(), 24, FRAME_HEADER), b'\3' * 24)
+                    self.assertEqual(writes[:2], [FRAME_HEADER, None])
+                    time.sleep(0.05)
+                    self.assertEqual(len(core.renders), 3)
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    parent.send(json.dumps({'kind': 'stop'}).encode())
+                    thread.join(3)
+                    parent.close()
+                    os.close(lock_fd)
+                    self.assertFalse(thread.is_alive(), 'worker failed to stop')
 
 
 class CoreAudioTests(unittest.TestCase):

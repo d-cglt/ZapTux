@@ -7,6 +7,7 @@ import math
 import mmap
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mpv_handoff.diagnostics import classify_extractor_log
-from mpv_handoff.frame_config import frame_dimensions
+from mpv_handoff.frame_config import FRAME_HEADER, FRAME_STORAGE, frame_dimensions
 from mpv_handoff.streamlink_producer import Producer
 from prototype.mpv_binding import (
     EndFile,
@@ -166,54 +167,93 @@ def run(fd, frame_fd):
         raise TypeError('invalid startup settings')
     sock.setblocking(False)
     frame_fd = os.open(f'/proc/self/fd/{frame_fd}', os.O_RDWR)
-    if os.fstat(frame_fd).st_size != frame_bytes:
+    storage_size = os.fstat(frame_fd).st_size
+    # Accept the original fixed-size layout for older direct worker callers.
+    legacy = storage_size == frame_bytes
+    if not legacy and storage_size != FRAME_STORAGE:
         raise ValueError('frame storage size does not match dimensions')
-    shared = mmap.mmap(frame_fd, frame_bytes)
+    shared = mmap.mmap(frame_fd, storage_size)
     core = None
     producer = None
     ready = threading.Event()
     changed = threading.Event()
     stopping = threading.Event()
     failures = []
+    resize_lock = threading.Lock()
+    requested_size: list[tuple[int, int] | None] = [None]
 
     def send(kind, **values):
         sock.send(json.dumps(dict(kind=kind, **values)).encode())
 
     def render(core):
-        callback = UpdateCallback(lambda _: changed.set())
+        def on_update(_):
+            with resize_lock:
+                changed.set()
+        callback = UpdateCallback(on_update)
         try:
             api = C.create_string_buffer(b'sw')
             params = (RenderParam * 2)(RenderParam(1, C.cast(api, C.c_void_p)), RenderParam(0, None))
             core.check(core._render_create(C.byref(core.render_context), core.handle, params))
             core._render_callback(core.render_context, C.cast(callback, C.c_void_p), None)
-            size = (C.c_int * 2)(width, height)
+            current_size = (width, height)
             fmt = C.create_string_buffer(b'bgr0')
-            stride = C.c_size_t(width * 4)
-            # mmap starts page aligned; render locally then publish under a nonblocking file lock.
-            pixels = (C.c_ubyte * frame_bytes)()
-            rp = (RenderParam * 5)(RenderParam(17, C.cast(size, C.c_void_p)),
-                                  RenderParam(18, C.cast(fmt, C.c_void_p)),
-                                  RenderParam(19, C.cast(C.byref(stride), C.c_void_p)),
-                                  RenderParam(20, C.cast(pixels, C.c_void_p)), RenderParam(0, None))
+            def allocate(dimensions):
+                w, h = dimensions
+                size = (C.c_int * 2)(w, h)
+                stride = C.c_size_t(w * 4)
+                pixels = (C.c_ubyte * (w * h * 4))()
+                rp = (RenderParam * 5)(RenderParam(17, C.cast(size, C.c_void_p)),
+                                      RenderParam(18, C.cast(fmt, C.c_void_p)),
+                                      RenderParam(19, C.cast(C.byref(stride), C.c_void_p)),
+                                      RenderParam(20, C.cast(pixels, C.c_void_p)), RenderParam(0, None))
+                return size, stride, pixels, rp
+            # Keep the parameter backing objects alive as long as rp is used.
+            _size, _stride, pixels, rp = allocate(current_size)
             ready.set()
+            notify_pending = False
+            publish_pending = False
             while not stopping.is_set():
-                if not changed.wait(0.1):
+                if notify_pending:
+                    try:
+                        send('frame')
+                        notify_pending = False
+                    except BlockingIOError:
+                        pass
+                timeout = 0.005 if publish_pending else (0.02 if notify_pending else 0.1)
+                updated = changed.wait(timeout)
+                if stopping.is_set():
+                    break
+                if updated:
+                    with resize_lock:
+                        changed.clear()
+                        target, requested_size[0] = requested_size[0], None
+                    if target is not None and target != current_size:
+                        _size, _stride, pixels, rp = allocate(target)
+                        current_size = target
+                    core.check(core._render(core.render_context, rp))
+                    publish_pending = True
+                if not publish_pending:
                     continue
-                changed.clear()
-                core.check(core._render(core.render_context, rp))
                 try:
                     fcntl.flock(frame_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
                 try:
-                    shared[:] = pixels
+                    if legacy:
+                        shared[:] = pixels
+                    else:
+                        shared[FRAME_HEADER:FRAME_HEADER + len(pixels)] = pixels
+                        shared[:FRAME_HEADER] = struct.pack('=II', *current_size)
                 finally:
                     fcntl.flock(frame_fd, fcntl.LOCK_UN)
+                publish_pending = False
                 try:
                     send('frame')
                 except BlockingIOError:
-                    pass  # Latest frame wins; notifications are hints.
-        except (MpvError, OSError, ValueError, TypeError, RuntimeError) as exc:
+                    notify_pending = True  # Retry even if playback is paused.
+                else:
+                    notify_pending = False
+        except (MpvError, OSError, ValueError, TypeError, RuntimeError, MemoryError) as exc:
             failures.append(str(exc))
             ready.set()
         finally:
@@ -275,6 +315,13 @@ def run(fd, frame_fd):
                     volume_reply = (core.property_string(b'volume'),)
                 if msg['kind'] == 'mute':
                     core.mute(msg['value'], msg['request'])
+                if msg['kind'] == 'resize':
+                    target = frame_dimensions(msg['frame_size'])
+                    if legacy:
+                        raise ValueError('resize requires bounded frame storage')
+                    with resize_lock:
+                        requested_size[0] = target
+                        changed.set()
 
             except BlockingIOError:
                 pass
@@ -325,6 +372,7 @@ def run(fd, frame_fd):
         if producer:
             producer.stream.close()
         shared.close()
+        os.close(frame_fd)
         sock.close()
 
 

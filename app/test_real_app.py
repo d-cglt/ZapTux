@@ -23,6 +23,24 @@ from virtual_tv.session import Session
 @unittest.skipUnless(shutil.which('ffmpeg') and ctypes.util.find_library('mpv'),
                      'ffmpeg and libmpv required')
 class RealHandoffTests(unittest.TestCase):
+    def test_default_window_enables_dynamic_rendering(self):
+        app = QApplication.instance() or QApplication([])
+        if not isinstance(app, QApplication):
+            self.fail('existing Qt application is not a QApplication')
+        app.setQuitOnLastWindowClosed(False)
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'settings.json')
+            store.save(Settings(False, 1, (Channel(1, 'Missing', 'file', str(Path(directory) / 'missing')),)))
+            window = Window(store, cache_path=Path(directory) / 'cache' / 'metadata.json')
+            try:
+                self.assertTrue(window.video.dynamic_resize)
+            finally:
+                window.close()
+                deadline = time.monotonic() + 10
+                while not window.shutdown_complete and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                self.assertTrue(window.shutdown_complete)
+
     def test_translucent_window_composes_dynamic_real_video(self):
         app = QApplication.instance() or QApplication([])
         if not isinstance(app, QApplication):

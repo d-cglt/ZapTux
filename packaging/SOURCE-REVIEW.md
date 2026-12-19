@@ -1,5 +1,95 @@
 # Candidate source and license review — not clearance
 
+## 0.0.2 local testing build — 2026-12-19
+
+The new local-testing AppImage, SHA-256 `812ffda8fb38e5da39f95ad07236af879fd6f9265a5a57a20cb0d1aaac58ff7e`, passed normal and extract-and-run host package checks. It is not the final release artifact. A bounded comparison against the older reviewed candidate found the same 3,828 regular-file paths, with six application code or documentation files changed; the runtime prefix and all 1,865 Streamlink-stage files were byte-identical. Extraction omitted xattrs and filesystem metadata was not compared. Details and per-file hashes are retained locally under `build/0.0.2-comparison-20261219/`.
+
+The retained mpv binaries still contain build-account paths. A limited scan of the new payload produced untriaged secret-pattern leads; counts are not evidence of actual secrets. Streamlink plugins can persist cache data including cookies or tokens, depending on plugin behavior, which was not tested. Frame buffers now use temporary file-backed storage that may reach disk or swap. The focused Streamlink review below does not clear these privacy issues or the remaining dependency, source and notice obligations.
+
+## Streamlink wheel priority review — 2026-12-19 (not cleared)
+
+**Scope:** local `build/streamlink-site`, its 20 retained wheels in
+`build/0.0.2-wheel-review/`, and the new
+`build/0.0.2-local-testing-20261219/ZapTux-0.0.2-local-testing-x86_64.AppImage`.
+The AppImage SHA-256 was verified as
+`812ffda8fb38e5da39f95ad07236af879fd6f9265a5a57a20cb0d1aaac58ff7e`.
+The older candidate observations below are historical and do not by themselves
+verify this new build. This is a bounded local inventory and priority review,
+not legal advice, a recipient notice bundle, source offer or distribution clearance.
+
+The table lists installed license/notice filenames found by name, not a complete
+file-level license determination. Paths are relative to `build/streamlink-site/`;
+`D` means the `<package>-<version>.dist-info/` directory named in the first
+column. The corresponding retained wheel filename and SHA-256 for each row are
+in `build/0.0.2-wheel-review/manifest.json` under `distribution_metadata_directory`,
+`wheel_filename` and `sha256`; all 20 retained wheel hashes were recomputed and
+matched that manifest. These local hashes do not authenticate the wheels.
+
+| Package-version (`D`) | Installed license/notice paths |
+| --- | --- |
+| attrs-26.1.0 | `D/licenses/LICENSE` |
+| certifi-2026.11.20 | `D/licenses/LICENSE` |
+| charset_normalizer-3.5.3 | `D/licenses/LICENSE` |
+| h11-0.16.0 | `D/licenses/LICENSE.txt` |
+| idna-3.22 | `D/licenses/LICENSE.md` |
+| isodate-0.7.2 | `D/LICENSE` |
+| lxml-6.2.1 | `D/licenses/LICENSE.txt`, `D/licenses/LICENSES.txt` |
+| outcome-1.3.0.post0 | `D/LICENSE`, `D/LICENSE.APACHE2`, `D/LICENSE.MIT` |
+| pycountry-26.2.16 | `D/licenses/LICENSE.txt`, `pycountry/COPYRIGHT.txt` |
+| pycryptodome-4.8.0 | `D/licenses/LICENSE.rst`, `D/licenses/src/mldsa-native/LICENSE`, `D/licenses/src/mlkem-native/LICENSE` |
+| PySocks-1.7.1 | `D/LICENSE` |
+| requests-2.34.2 | `D/licenses/LICENSE`, `D/licenses/NOTICE` |
+| sniffio-1.3.1 | `D/LICENSE`, `D/LICENSE.APACHE2`, `D/LICENSE.MIT` |
+| sortedcontainers-2.4.0 | `D/LICENSE` |
+| streamlink-8.6.3 | `D/licenses/LICENSE` |
+| trio-0.35.0 | `D/licenses/LICENSE`, `D/licenses/LICENSE.APACHE2`, `D/licenses/LICENSE.MIT` |
+| trio_websocket-0.12.2 | `D/LICENSE` |
+| urllib3-2.8.1 | `D/licenses/LICENSE.txt` |
+| websocket_client-1.9.2 | `D/licenses/LICENSE` |
+| wsproto-1.3.2 | `D/licenses/LICENSE` |
+
+**Priority findings:**
+
+- `pycountry-26.2.16.dist-info/METADATA:5` declares `LGPL-2.1-only`;
+  `pycountry/COPYRIGHT.txt:3-5` says version 2.1 **or any later version** for
+  pycountry, while lines 38-43 say the Debian iso-codes data in source databases
+  and locales is under LGPL 2.1. Installed `pycountry/databases/` and `locales/`
+  are present. Resolve the scope and version terms against exact corresponding
+  sources and data notices; do not treat the metadata as a complete data audit.
+- `lxml-6.2.1.dist-info/licenses/LICENSES.txt:39-51,78,103` says official
+  binary wheels bundle zlib, iconv, libxml2, libxslt and libexslt, listing zlib,
+  LGPL 2.1 for iconv and MIT for the latter three. This is the wheel's own
+  statement, not independent identification of exact versions or link modes.
+  `readelf -d` on `lxml/etree.cpython-315-x86_64-linux-gnu.so` lists only
+  `librt.so.1`, `libm.so.6`, `libpthread.so.0` and `libc.so.6` as NEEDED;
+  absence of those five names does not establish how they were linked. The same
+  notice at lines 23-36 identifies schematron resources and describes two XSL
+  transformations as unlicensed. Inspect actual included resources, exact native
+  sources, build configuration, notices and LGPL replacement/relinking needs.
+
+**Local verification and limits:** The new AppImage's SquashFS offset was
+`870904` (`--appimage-offset`). Its `usr/lib/streamlink-site` was extracted with
+`unsquashfs -no-xattrs -d build/0.0.2-local-testing-streamlink-review-20261219/payload -o 870904 <AppImage> usr/lib/streamlink-site`;
+this separate ignored directory is retained for inspection. Comparison of regular
+file contents by SHA-256 found all 1,865 artifact files identical to the local
+stage, with no artifact-only files; 877 stage-only files were 873 bytecode/cache
+files and four top-level `bin` files, consistent with the builder exclusions.
+Recheck with `diff -qr -x __pycache__ -x '*.pyc' -x bin build/streamlink-site build/0.0.2-local-testing-streamlink-review-20261219/payload/usr/lib/streamlink-site`.
+Extraction omitted xattrs; metadata, other AppImage contents and runtime behavior
+were not checked here.
+
+For wheel comparison, read each ZIP member, skip directory entries and
+`.dist-info/RECORD`, map Streamlink's `.data/data/` prefix to the stage root,
+and compare SHA-256 with the installed file: 1,824 members matched, none missing
+or different. Installed `RECORD`, generated files and additional stage files
+are not established by that comparison. The retained manifest records the earlier
+comparison and cache provenance leads, not authenticated origin. For reproduction,
+run `sha256sum build/0.0.2-wheel-review/*.whl` and compare against its manifest;
+inspect the staged paths and `METADATA`, `COPYRIGHT.txt`, `LICENSES.txt`, and
+`readelf -d` as cited above. No network retrieval was performed. Exact sources,
+patches, build inputs, full vendored-code and notice review, recipient delivery,
+and all non-Streamlink artifact obligations remain open.
+
 ## 0.0.2 candidate review (not cleared)
 
 The local candidate's payload inventory and review leads are in the ignored

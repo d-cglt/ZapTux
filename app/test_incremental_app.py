@@ -77,15 +77,17 @@ class IncrementalAppTests(app_test_support.AppTestCase):
 
     def test_youtube_quality_applies_to_virtual_session_items(self):
         self.store.save(Settings(False, 1, (Channel(1, 'File', 'file', '/one'), self.youtube),
-                                 youtube_max_height=720))
+                                 youtube_max_height=2160))
         window, worker = self.begin()
         self.assertNotIn('youtube_max_height', window.video.load_options[-1])
         self.emit_start(worker)
-        self.assertEqual(window.video.load_options[-1]['youtube_max_height'], 720)
+        self.assertEqual(window.video.load_options[-1]['youtube_max_height'], 2160)
+        self.assertNotIn('frame_size', window.video.load_options[-1])
         worker.batch.emit(worker.generation, (self.second,), self.next_cursor)
         self.clock.monotonic.return_value = 106
         window.advance_timeline()
-        self.assertEqual(window.video.load_options[-1]['youtube_max_height'], 720)
+        self.assertEqual(window.video.load_options[-1]['youtube_max_height'], 2160)
+        self.assertNotIn('frame_size', window.video.load_options[-1])
 
     def test_random_start_loads_immediately_without_full_discovery(self):
         window, worker = self.begin()

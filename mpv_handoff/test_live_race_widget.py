@@ -27,6 +27,7 @@ class FakePlayer:
         self.youtube_max_height = youtube_max_height
         self.process = SimpleNamespace(pid=1000 + len(self.instances))
         self.loaded = self.has_frame = self.retiring = False
+        self.frame_pending = self.dynamic = False
         self.audio_codec = self.volume = None
         self.mute: str | None = None
         self.volume_sent, self.volume_inflight = volume, False
