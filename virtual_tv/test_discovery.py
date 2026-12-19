@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import json
 import os
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from virtual_tv import Discovery, DiscoveryError, youtube_channel_url
 from virtual_tv.discovery import PlaylistChanged, _run_filesystem
@@ -81,6 +82,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         discovery = Discovery()
         discovery._run = AsyncMock(return_value={'entries': []})
         await discovery.youtube('https://youtube.com/@gog/videos?list=PL123')
+        assert discovery._run.await_args is not None
         self.assertEqual(discovery._run.await_args.args[-1],
                          'https://www.youtube.com/playlist?list=PL123')
     async def test_incremental_count_change_precedes_out_of_range_validation(self):
@@ -499,6 +501,25 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x.title for x in result], ['A.mkv', 'b.MP4'])
             self.assertEqual([x.duration for x in result], [3.5, 2])
             self.assertEqual([x.playlist_index for x in result], [None, None])
+
+    async def test_source_discovery_uses_path_extractor_without_js_runtime_flags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            executable = Path(folder) / 'yt-dlp'
+            arguments = Path(folder) / 'arguments.json'
+            executable.write_text(
+                f'#!{sys.executable}\n'
+                'import json, sys\n'
+                f'open({str(arguments)!r}, "w").write(json.dumps(sys.argv[1:]))\n'
+                'assert "--js-runtimes" not in sys.argv\n'
+                'print(json.dumps({"channel_id": "UCNeU-ameY0dcKiltExqvhIw"}))\n'
+            )
+            executable.chmod(0o755)
+            with patch.dict(os.environ, {'PATH': folder}):
+                result = await Discovery().youtube_channel_playlist('https://youtube.com/@gog')
+            self.assertEqual(result, 'https://www.youtube.com/playlist?list=UUNeU-ameY0dcKiltExqvhIw')
+            args = json.loads(arguments.read_text())
+            self.assertIn('--ignore-config', args)
+            self.assertEqual(args[-1], 'https://www.youtube.com/@gog/videos')
 
     async def test_subprocess_failure_timeout_and_cancellation(self):
         discovery = Discovery(timeout=0.1)

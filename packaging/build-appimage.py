@@ -19,6 +19,7 @@ FFMPEG_LIBRARIES = ('libavcodec.so.63', 'libavdevice.so.63', 'libavfilter.so.12'
 FFMPEG_PREFIXES = tuple(name.rsplit('.', 1)[0] + '.' for name in FFMPEG_LIBRARIES)
 DEFAULT_OUTPUT = ROOT / 'build' / 'ZapTux-0.0.2-beta-x86_64.AppImage'
 STREAMLINK_VERSION = '8.6.3'
+EJS_VERSION = '0.8.0'
 
 
 def run(*args, **kwargs):
@@ -75,6 +76,18 @@ def copy_pyside(source, destination):
                 for module in excluded))
         elif relative == Path('Qt/libexec'):
             ignored.update(tools.intersection(names))
+        elif relative == Path('Qt/plugins'):
+            ignored.update({'designer', 'egldeviceintegrations', 'qmltooling', 'sqldrivers'}.intersection(names))
+        elif relative == Path('Qt/plugins/platforminputcontexts'):
+            # Optional Qt virtual keyboard needs Addons; compose and IBus remain.
+            ignored.update({'libqtvirtualkeyboardplugin.so'}.intersection(names))
+        elif relative == Path('Qt/qml/QtQml'):
+            ignored.update({'StateMachine'}.intersection(names))
+        elif relative == Path('Qt/qml/QtQuick'):
+            ignored.update({'Pdf', 'Scene2D', 'Scene3D', 'VirtualKeyboard'}.intersection(names))
+        elif relative == Path('Qt/qml/QtWayland/Compositor'):
+            # Server-side compositor modules are not Wayland client plugins.
+            ignored.update({'IviApplication', 'PresentationTime', 'WlShell', 'XdgShell'}.intersection(names))
         elif relative.parent == Path('Qt/plugins'):
             ignored.update(ignore_unused_qt_plugins(directory, names))
         return ignored
@@ -183,6 +196,73 @@ def copy_streamlink_stage(source, destination, bindir):
     launcher.chmod(0o755)
 
 
+def write_ytdlp_launcher(bindir):
+    shutil.copy2(PACKAGING / 'yt-dlp-launcher.py', bindir / 'yt-dlp-launcher.py')
+    launcher = bindir / 'yt-dlp'
+    launcher.write_text('#!/bin/sh\nHERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+                        'exec "$HERE/python3" "$HERE/yt-dlp-launcher.py" "$@"\n')
+    launcher.chmod(0o755)
+
+
+def ejs_metadata(package):
+    metadata = package.parent / f'yt_dlp_ejs-{EJS_VERSION}.dist-info'
+    if not metadata.is_dir() or importlib.metadata.Distribution.at(metadata).version != EJS_VERSION:
+        raise ValueError(f'yt-dlp-ejs {EJS_VERSION} metadata is required alongside {package}')
+    for path in (package / 'yt/solver/core.min.js', package / 'yt/solver/lib.min.js',
+                 metadata / 'licenses/LICENSE'):
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'yt-dlp-ejs required file missing or empty: {path}')
+    return metadata
+
+
+def check_staged_ytdlp(app):
+    """Verify the staged launcher and Node/EJS provider before publication."""
+    usr = app / 'usr'
+    with tempfile.TemporaryDirectory(prefix='zaptux-ytdlp-check-') as home:
+        env = {'HOME': home, 'PATH': str(usr / 'bin') + os.pathsep + '/usr/bin:/bin',
+               'PYTHONHOME': str(usr), 'PYTHONPATH': str(usr / 'lib/python-site'),
+               'PYTHONNOUSERSITE': '1', 'LD_LIBRARY_PATH': str(usr / 'lib')}
+        script = ("import runpy,sys; checks=runpy.run_path(sys.argv[1]); "
+                  "checks['check_ejs_execution'](); checks['check_yt_dlp_provider'](); "
+                  "checks['check_yt_dlp_runtime']()")
+        run(str(usr / 'bin/python3'), '-I', '-c', script,
+            str(usr / 'share/zaptux-package-check.py'), env=env, cwd=home, timeout=100)
+
+
+def publish_appimage(app, image, output, runtime, mksquashfs):
+    check_staged_ytdlp(app)
+    run(mksquashfs, str(app), str(image), '-noappend', '-comp', 'zstd',
+        '-processors', '2', stdout=subprocess.DEVNULL)
+    with tempfile.NamedTemporaryFile(prefix=output.name + '.', dir=output.parent) as staged:
+        with runtime.open('rb') as prefix, image.open('rb') as payload:
+            shutil.copyfileobj(prefix, staged)
+            shutil.copyfileobj(payload, staged)
+        staged.flush()
+        os.chmod(staged.name, 0o755)
+        os.link(staged.name, output)
+
+
+def check_output_filesystem(output):
+    """Fail before building if atomic, no-clobber publication is unavailable."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix='.zaptux-link-test-', dir=output.parent) as tmp:
+            source = Path(tmp) / 'source'
+            source.touch()
+            os.link(source, Path(tmp) / 'link')
+    except OSError as exc:
+        raise RuntimeError(f'output filesystem must support hard links: {exc}') from exc
+
+
+def prepare_output(requested):
+    requested = Path(requested)
+    output = requested.parent.resolve() / requested.name
+    if os.path.lexists(output):
+        raise FileExistsError(f'output already exists: {output}')
+    check_output_filesystem(output)
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime', required=True, type=Path, help='type-2 AppImage runtime for this architecture')
@@ -192,7 +272,10 @@ def main():
     parser.add_argument('--ffmpeg-prefix', type=Path, help='experimental staged no-FDK FFmpeg 9 prefix (bin/ and lib/)')
     parser.add_argument('--mpv-prefix', type=Path, help='staged matching mpv CLI and libmpv (requires --ffmpeg-prefix)')
     args = parser.parse_args()
-    output = (args.output or DEFAULT_OUTPUT).resolve()
+    try:
+        output = prepare_output(args.output or DEFAULT_OUTPUT)
+    except (OSError, RuntimeError) as exc:
+        parser.error(str(exc))
     streamlink_site = args.streamlink_site.resolve()
     try:
         check_streamlink_stage(streamlink_site)
@@ -234,13 +317,16 @@ def main():
         parser.error('missing required tools: ' + ', '.join(k for k, v in tools.items() if not v))
     tools = {name: path for name, path in tools.items() if path is not None}
     modules = {}
-    for name in ('PySide6', 'shiboken6', 'yt_dlp'):
+    for name in ('PySide6', 'shiboken6', 'yt_dlp', 'yt_dlp_ejs'):
         module_file = importlib.import_module(name).__file__
         if module_file is None:
             raise RuntimeError(f'{name} has no module file')
         modules[name] = Path(module_file).parent
+    try:
+        ejs_info = ejs_metadata(modules['yt_dlp_ejs'])
+    except ValueError as exc:
+        parser.error(str(exc))
     qt_plugins = Path(subprocess.check_output(['qtpaths6', '--plugin-dir'], text=True).strip())
-    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='zaptux-appimage-') as tmp:
         app = Path(tmp) / 'AppDir'
         bindir, lib, share = app / 'usr/bin', app / 'usr/lib', app / 'usr/share'
@@ -274,12 +360,12 @@ def main():
                 copy_pyside(source, site / name)
             else:
                 copy_tree(source, site / name)
+        copy_tree(ejs_info, site / ejs_info.name)
         copy_streamlink_stage(streamlink_site, lib / 'streamlink-site', bindir)
         shutil.copy2(Path(sys.executable).resolve(), bindir / 'python3')
         for name in ('mpv', 'ffprobe', 'node'):
             shutil.copy2(Path(tools[name]).resolve(), bindir / name)
-        (bindir / 'yt-dlp').write_text('#!/bin/sh\nexec "$(dirname "$0")/python3" -m yt_dlp "$@"\n')
-        (bindir / 'yt-dlp').chmod(0o755)
+        write_ytdlp_launcher(bindir)
         for name in ('platforms', 'platformthemes', 'wayland-decoration-client',
                      'wayland-graphics-integration-client', 'imageformats', 'iconengines',
                      'styles', 'tls', 'xcbglintegrations'):
@@ -323,16 +409,7 @@ def main():
                     continue
                 shutil.copy2(source.resolve(), lib / name)
         image = Path(tmp) / 'payload.squashfs'
-        run(tools['mksquashfs'], str(app), str(image), '-noappend', '-comp', 'zstd', '-processors', '2', stdout=subprocess.DEVNULL)
-        staged = output.with_name(output.name + '.tmp')
-        try:
-            with staged.open('wb') as out, runtime.open('rb') as prefix, image.open('rb') as payload:
-                shutil.copyfileobj(prefix, out)
-                shutil.copyfileobj(payload, out)
-            staged.chmod(0o755)
-            staged.replace(output)
-        finally:
-            staged.unlink(missing_ok=True)
+        publish_appimage(app, image, output, runtime, tools['mksquashfs'])
     print(f'Built {output}')
 
 

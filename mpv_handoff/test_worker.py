@@ -209,6 +209,18 @@ class CoreAudioTests(unittest.TestCase):
         initialize.assert_called_once_with(1)
         return core, options
 
+    def test_tls_verification_and_ca_file_before_initialization(self):
+        for environment, expected in (({}, None), ({'SSL_CERT_FILE': ''}, None),
+                                      ({'SSL_CERT_DIR': '/custom/certs'}, None),
+                                      ({'SSL_CERT_FILE': '/custom/ca.pem'}, b'/custom/ca.pem')):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):
+                _, options = self.make_core('null')
+                self.assertLess(options.index((b'tls-verify', b'yes')), options.index(('initialized', None)))
+                ca_options = [value for key, value in options if key == b'tls-ca-file']
+                self.assertEqual(ca_options, [] if expected is None else [expected])
+                if expected is not None:
+                    self.assertLess(options.index((b'tls-ca-file', expected)), options.index(('initialized', None)))
+
     def test_auto_omits_audio_output_option(self):
         _, options = self.make_core('auto')
         self.assertNotIn(b'ao', [key for key, _ in options])
@@ -245,6 +257,19 @@ class CoreAudioTests(unittest.TestCase):
         for value in (True, False, -1, 361, 720.0, '720', None):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 worker.Core('null', youtube_max_height=value)
+
+    def test_node_on_path_does_not_change_source_ytdl_options(self):
+        with tempfile.TemporaryDirectory() as folder:
+            node = os.path.join(folder, 'node')
+            with open(node, 'w') as executable:
+                executable.write('#!/bin/sh\nexit 0\n')
+            os.chmod(node, 0o755)
+            with patch.dict(os.environ, {'PATH': folder}):
+                _, automatic = self.make_core('null')
+                _, preferred = self.make_core('null', youtube_max_height=360)
+        self.assertNotIn(b'ytdl-raw-options', dict(automatic))
+        self.assertEqual(dict(preferred)[b'ytdl-raw-options'],
+                         b'format-sort=height~360,format-sort-force=')
 
     def test_youtube_selector_with_yt_dlp_synthetic_formats(self):
         try:

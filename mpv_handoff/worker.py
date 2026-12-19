@@ -83,8 +83,13 @@ class Core(Mpv):
             for key, value in ((b'vo', b'libmpv'), (b'terminal', b'no'),
                                (b'config', b'no'), (b'osc', b'no'),
                                (b'osd-level', b'0'), (b'mute', b'yes'),
-                               (b'ytdl', b'yes')):
+                               (b'ytdl', b'yes'), (b'tls-verify', b'yes')):
                 self.check(self._set_option(self.handle, key, value))
+            # mpv's TLS backend may not consume OpenSSL's environment variable.
+            # Forward the launcher's (or administrator's) file without replacing it.
+            ca_file = os.environ.get('SSL_CERT_FILE')
+            if ca_file:
+                self.check(self._set_option(self.handle, b'tls-ca-file', os.fsencode(ca_file)))
             self.check(self._set_option(self.handle, b'volume', str(volume).encode('ascii')))
             if youtube_max_height:
                 sort = f'format-sort=height~{youtube_max_height},format-sort-force='.encode('ascii')

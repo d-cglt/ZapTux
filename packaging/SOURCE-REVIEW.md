@@ -1,5 +1,11 @@
 # Candidate source and license review — not clearance
 
+## Ubuntu/Fedora local testing build — 2026-12-19
+
+The Ubuntu-baseline local testing artifact has SHA-256 `fab205e8943a225d242fdc90e557b921069f7bb2b9916183ff00a323e24c4ffd`. It passed isolated Ubuntu and Fedora package checks, synthetic EJS solver tests, selected public-stream checks and an offline Ubuntu VM digital-audio test; the exact scope and limitations are in `build/ubuntu-2204-verified-candidate-20261219/RESULTS.md`. This is not a release artifact or distribution clearance.
+
+The build records wheel and source hashes, APT versions and downloaded archives, and selected notices. The base image and APT versions are not locked, and those records do not independently authenticate inputs or establish complete corresponding source, recipient notices, replacement/relinking rights or asset provenance. A limited byte-pattern scan of the 6,295 extracted files found 70 home-path matches in 19 files, 63 private-key-header matches in 20 files, and six AWS-key-shaped matches in three files; these are untriaged leads, not confirmed secrets. No `/home/<name>/` pattern was found in the candidate's mpv executable or libmpv, but that is not a comprehensive path or privacy audit. In particular, review the 22-distribution Streamlink stage and the added `yt-dlp-ejs` wheel with its bundled JavaScript dependencies separately from earlier candidates. The exact artifact also needs privacy triage and native-desktop verification; the previous Fedora build's path findings should not be assumed to apply without checking these different binaries.
+
 ## Ubuntu 22.04 baseline experiment — 2026-12-19
 
 A separate local experimental AppImage, SHA-256 `f92a9e9ee5b58bae86fdc4bbe18936e8bbb8033bf34a3246ee79434245d41e2d`, passed offline Ubuntu 22.04 and Fedora 45 container package checks and a private Ubuntu X11 playback test using null audio. Local fixtures exercised its mpv yt-dlp hook and Streamlink-to-mpv pipe; the normal FUSE package check passed on the development host with Fontconfig warnings. This artifact was built with an experimental packaging source copy: Qt plugin pruning remains unreviewed and has not been merged, while the Python 3.10 package-check compatibility change is tracked. Logs, inputs and limitations are retained under `build/ubuntu-2204-experiment-2-20261219/RESULTS.md`.

@@ -1,13 +1,53 @@
 ZapTux 0.0.2 beta: local x86_64 AppImage
 ========================================
 
-This is a host-derived build recipe, not a reproducible-bytes or distribution-
-independent build. Build on a trusted Linux x86_64 host with Python 3, PySide6,
-shiboken6, yt_dlp, libmpv.so.2, mpv, ffprobe, node, qtpaths6, ldconfig, ldd,
+Experimental Ubuntu 22.04 baseline recipe
+-----------------------------------------
+
+packaging/build-ubuntu-2204.sh runs only in a disposable Ubuntu 22.04 x86_64
+container with Python 3.10 already installed. Mount the source tree read-only
+at /src, a separately prepared input directory read-only at /inputs, and a new,
+empty output directory at /out; run /src/packaging/build-ubuntu-2204.sh inside
+the container with sufficient privileges for APT installation. APT needs network
+access. The output filesystem must support hard links. Source symlinks are
+rejected; the recipe records source manifests before and after the build and
+fails if they differ, but this does not prevent changes during the build.
+
+Prepare /inputs with the exact paths and files in ubuntu-2204-inputs.sha256,
+including wheels/, mpv and Node archives and the type-2 runtime. The script
+checks their recorded hashes and installs wheels offline, but those hashes do
+not authenticate upstream provenance. The container image and APT repositories
+are neither locked nor authenticated by this recipe; APT still uses its own
+configured verification. This is not a hermetic or reproducible-bytes build.
+Independently verify and audit all inputs, sources and licenses before use.
+
+The recipe uses PySide6 Essentials and shiboken6 6.8.3, yt-dlp 2026.10.21,
+yt-dlp-ejs 0.8.0, Streamlink 8.6.3, Node 22.15.0 and mpv 0.36.0; the manifest
+lists the other wheels. It records versions, available APT archives and hashes,
+selected notices, logs and the artifact hash in /out, then runs the artifact's
+offline extract-and-run package check. Failure or timeout leaves the artifact
+for diagnosis but fails the build. Successful checks do not constitute release
+clearance. The current recipe and online behavior have not been verified by the
+older candidate tests below.
+
+An older Ubuntu-baseline experiment, SHA-256
+f92a9e9ee5b58bae86fdc4bbe18936e8bbb8033bf34a3246ee79434245d41e2d, passed
+Ubuntu and Fedora container package checks and private-Xvfb Ubuntu local playback
+with null audio. Its recorded inputs were not authenticated; it is not release
+cleared. These results do not validate the current recipe, TLS changes or EJS
+integration. See ROADMAP.md and SOURCE-REVIEW.md for limitations and outstanding
+review.
+
+Host-derived builder
+--------------------
+
+This builder is not distribution-independent. Build on a trusted Linux x86_64
+host with Python 3, PySide6, shiboken6, yt_dlp, yt_dlp_ejs 0.8.0, libmpv.so.2,
+mpv, ffprobe, node, qtpaths6, ldconfig, ldd,
 and mksquashfs (zstd support). On Fedora, if the selected SDL2 compatibility
 library loads SDL3, the SDL3 x86_64 RPM and its installed license file are also
 required. The Python running the script supplies Python,
-PySide6, shiboken6, and yt_dlp. The host supplies the other tools and Qt
+PySide6, shiboken6, yt_dlp and yt_dlp_ejs. The host supplies the other tools and Qt
 plugins. Use mutually compatible Qt and PySide6 packages. The type-2 x86_64
 AppImage runtime is an explicit input; obtain and verify it independently.
 Only run this recipe against trusted binaries: ldd can execute code on some
@@ -38,7 +78,19 @@ with a private Streamlink site directory and forwards all arguments. It is avail
 to app child processes inheriting that environment. Direct YouTube live channels
 can race this producer against the mpv/yt-dlp path. The wrapper depends on AppRun's PYTHONHOME and library path.
 
---output selects another output path. The experimental --ffmpeg-prefix option
+The builder requires yt_dlp_ejs 0.8.0 metadata, license and both solver scripts.
+Its packaged yt-dlp wrapper ignores configuration, disables remote component
+downloads and selects only the bundled Node runtime, inserting this policy before
+any -- argument. It applies to packaged child processes using that wrapper, not
+source launches. The package check verifies EJS scripts against yt-dlp's bundled
+hashes, runs a synthetic offline Node solve and checks yt-dlp runtime initialization;
+these are not live YouTube tests. Review the EJS wheel and bundled notices,
+including its solver-library dependencies, before distribution.
+
+--output selects another output path. The output must not already exist, even as
+a dangling symlink; publication uses a hard link and therefore the output
+filesystem must support hard links. Existing outputs are never overwritten.
+The experimental --ffmpeg-prefix option
 uses a staged FFmpeg 9 installation with seven shared-library SONAMEs in lib/
 and ffprobe in bin/. It requires a new --output path and rejects discovered FDK
 libraries or FFmpeg dependencies resolved outside that stage. Build flags,
@@ -56,9 +108,39 @@ working FUSE configuration; --appimage-extract-and-run avoids that requirement
 at the cost of extracting to temporary storage. The package check exercises
 Qt import, libmpv creation, tool versions, a decoded local video frame, and a
 Python child process. Older candidates contain a weaker check that did not verify
-a frame was produced. It is not a GUI, audio, YouTube, or portability test. Node is bundled,
-but yt-dlp's JavaScript runtime selection depends on the bundled yt-dlp's own
-configuration and version; bundling Node alone does not guarantee YouTube works.
+a frame was produced. It is not a GUI, audio, live YouTube, TLS, or portability
+test; bundling Node and EJS does not guarantee YouTube works.
+
+TLS and trust
+-------------
+
+The current worker enables libmpv TLS verification and forwards a non-empty
+SSL_CERT_FILE as mpv's tls-ca-file. Self-signed or private-CA streams can fail
+unless the relevant clients trust the certificate or issuing CA. Do not disable
+verification as a workaround; configure appropriate trust for the environment.
+
+For packaged launches, AppRun selects one readable CA bundle containing at least
+one certificate. A nonempty SSL_CERT_FILE takes precedence and must be usable;
+otherwise it tries known OS bundle files, then OpenSSL's default CA file, then
+Streamlink's bundled certifi. It exports the chosen path as SSL_CERT_FILE and,
+when REQUESTS_CA_BUNDLE is unset or empty, sets that to the same path. The worker
+passes SSL_CERT_FILE to mpv. This is intended to align OpenSSL, Requests and mpv;
+other TLS libraries may use different trust policies.
+
+AppRun sets SSL_CERT_DIR empty, so roots present only in default hashed directories
+are not used, even if a bundle or certifi is available. If those roots are needed,
+prepare a combined CA bundle containing the intended public and private roots and
+set SSL_CERT_FILE to it. Review its contents carefully: it replaces the selected
+default bundle, rather than automatically adding to it.
+
+The packaged launcher refuses to start, including for --package-check, if
+OPENSSL_CONF or SSL_CERT_DIR is nonempty; if a nonempty SSL_CERT_FILE is unusable;
+if no usable bundle is found; or if a nonempty REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE
+does not identify the same file as the chosen bundle (including if it cannot be
+resolved). Same-file aliases are accepted. A CA path containing a newline or
+carriage return is also rejected. Empty overrides do not select a bundle; empty
+SSL_CERT_DIR and OPENSSL_CONF are accepted. These launch policies do not apply to
+source launches. The updated package and real online TLS behavior remain unverified.
 
 The app bundles Python (excluding unused Tkinter, Readline, GDBM adapters,
 sampling-profiler and build files), selected Qt plugins and Python packages,

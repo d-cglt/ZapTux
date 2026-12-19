@@ -1,17 +1,163 @@
 """Tests for the AppImage builder's selective PySide6 copy."""
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('build_appimage', Path(__file__).with_name('build-appimage.py'))
 assert spec is not None and spec.loader is not None
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
+
+
+class OutputTests(unittest.TestCase):
+    def test_existing_output_is_rejected_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'candidate.AppImage'
+            output.write_bytes(b'existing')
+            args = ['build-appimage.py', '--runtime', 'runtime', '--streamlink-site', 'site',
+                    '--output', str(output)]
+            with mock.patch.object(sys, 'argv', args), self.assertRaises(SystemExit) as exc:
+                builder.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(output.read_bytes(), b'existing')
+
+    def test_dangling_output_symlink_is_rejected_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'candidate.AppImage'
+            target = Path(tmp) / 'missing'
+            output.symlink_to(target)
+            args = ['build-appimage.py', '--runtime', 'runtime', '--streamlink-site', 'site',
+                    '--output', str(output)]
+            with mock.patch.object(sys, 'argv', args), self.assertRaises(SystemExit) as exc:
+                builder.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertTrue(output.is_symlink())
+            self.assertFalse(target.exists())
+
+    def test_unsupported_hard_links_fail_before_dependency_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'candidate.AppImage'
+            args = ['build-appimage.py', '--runtime', 'runtime', '--streamlink-site', 'site',
+                    '--output', str(output)]
+            with mock.patch.object(sys, 'argv', args), \
+                    mock.patch.object(builder.os, 'link', side_effect=OSError('not supported')), \
+                    mock.patch.object(builder, 'check_streamlink_stage') as stage, \
+                    self.assertRaises(SystemExit) as exc:
+                builder.main()
+            self.assertEqual(exc.exception.code, 2)
+            stage.assert_not_called()
+            self.assertFalse(output.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class StagedValidationTests(unittest.TestCase):
+    def test_staged_check_uses_bundled_interpreter_and_clean_environment(self):
+        app = Path('/tmp/staged app')
+        with mock.patch.object(builder, 'run') as run:
+            builder.check_staged_ytdlp(app)
+        args, kwargs = run.call_args
+        self.assertEqual(args[:3], (str(app / 'usr/bin/python3'), '-I', '-c'))
+        self.assertIn("checks['check_yt_dlp_provider']()", args[3])
+        self.assertEqual(args[4], str(app / 'usr/share/zaptux-package-check.py'))
+        self.assertEqual(kwargs['timeout'], 100)
+        self.assertEqual(kwargs['env']['PYTHONPATH'], str(app / 'usr/lib/python-site'))
+        self.assertEqual(kwargs['env']['LD_LIBRARY_PATH'], str(app / 'usr/lib'))
+        self.assertEqual(set(kwargs['env']), {'HOME', 'PATH', 'PYTHONHOME', 'PYTHONPATH',
+                                              'PYTHONNOUSERSITE', 'LD_LIBRARY_PATH'})
+        self.assertNotIn('NODE_OPTIONS', kwargs['env'])
+
+    def test_failed_or_timed_out_stage_check_never_builds_or_publishes(self):
+        for failure in (RuntimeError('incompatible'), subprocess.TimeoutExpired('check', 100)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / 'candidate.AppImage'
+                image = root / 'payload.squashfs'
+                with mock.patch.object(builder, 'check_staged_ytdlp', side_effect=failure), \
+                        mock.patch.object(builder, 'run') as run:
+                    with self.assertRaises(type(failure)):
+                        builder.publish_appimage(root / 'AppDir', image, output, root / 'runtime', 'mksquashfs')
+                run.assert_not_called()
+                self.assertFalse(image.exists())
+                self.assertFalse(output.exists())
+
+
+class YtDlpPackagingTests(unittest.TestCase):
+    def test_ejs_requires_matching_metadata_solver_scripts_and_license(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / 'yt_dlp_ejs'
+            solver = package / 'yt/solver'
+            solver.mkdir(parents=True)
+            metadata = root / 'yt_dlp_ejs-0.8.0.dist-info'
+            (metadata / 'licenses').mkdir(parents=True)
+            (metadata / 'METADATA').write_text('Name: yt-dlp-ejs\nVersion: 0.8.0\n')
+            (metadata / 'licenses/LICENSE').write_text('notice')
+            for name in ('core.min.js', 'lib.min.js'):
+                (solver / name).write_text('script')
+            self.assertEqual(builder.ejs_metadata(package), metadata)
+            (metadata / 'licenses/LICENSE').unlink()
+            with self.assertRaisesRegex(ValueError, 'required file'):
+                builder.ejs_metadata(package)
+            (metadata / 'licenses/LICENSE').write_text('notice')
+            (metadata / 'METADATA').write_text('Name: yt-dlp-ejs\nVersion: 0.7.0\n')
+            with self.assertRaisesRegex(ValueError, '0.8.0'):
+                builder.ejs_metadata(package)
+
+    def test_real_yt_dlp_option_parser_preserves_policy_after_ignore_config(self):
+        try:
+            from yt_dlp.options import parseOpts
+            from yt_dlp.version import __version__
+        except ImportError:
+            self.skipTest('yt-dlp is not installed')
+        if __version__ != '2026.10.21':
+            self.skipTest('requires yt-dlp 2026.10.21')
+        spec = importlib.util.spec_from_file_location('yt_dlp_launcher',
+                                                      Path(__file__).with_name('yt-dlp-launcher.py'))
+        assert spec is not None and spec.loader is not None
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        args = ['launcher', '--ignore-config', '--remote-components', 'ejs:github',
+                '--js-runtimes', 'deno', '--', 'https://example.test/a b']
+        with mock.patch.object(sys, 'argv', args), \
+                mock.patch.object(launcher, '__file__', '/tmp/bundled tools/yt-dlp-launcher.py'), \
+                mock.patch.object(launcher.runpy, 'run_module'):
+            launcher.main()
+            _, opts, urls = parseOpts(sys.argv[1:])
+        self.assertEqual(opts.remote_components, [])
+        self.assertEqual(opts.js_runtimes, ['node:/tmp/bundled tools/node'])
+        self.assertTrue(opts.ignoreconfig)
+        self.assertEqual(urls, ['https://example.test/a b'])
+
+    def test_launcher_enforces_policy_before_separator_with_space_safe_arguments(self):
+        with tempfile.TemporaryDirectory(prefix='zaptux path ') as tmp:
+            root = Path(tmp)
+            bindir = root / 'bin with spaces'
+            bindir.mkdir()
+            (bindir / 'python3').symlink_to(sys.executable)
+            site = root / 'site'
+            (site / 'yt_dlp').mkdir(parents=True)
+            (site / 'yt_dlp/__init__.py').touch()
+            (site / 'yt_dlp/__main__.py').write_text('import json,sys; print(json.dumps(sys.argv[1:]))\n')
+            builder.write_ytdlp_launcher(bindir)
+            env = dict(os.environ, PYTHONPATH=str(site), PYTHONHOME='')
+            for args in (['--ignore-config', '--flat-playlist', '--', 'https://example.test/a b'],
+                         ['--remote-components', 'ejs:github', '--js-runtimes', 'deno',
+                          '--no-playlist', '--', 'https://example.test/live']):
+                result = subprocess.run([str(bindir / 'yt-dlp'), *args], env=env,
+                                        text=True, capture_output=True, check=True, timeout=10)
+                parsed = json.loads(result.stdout)
+                marker = args.index('--')
+                self.assertEqual(parsed[:marker], args[:marker])
+                self.assertEqual(parsed[marker:marker + 5], ['--ignore-config', '--no-remote-components',
+                                 '--no-js-runtimes', '--js-runtimes', f'node:{bindir / "node"}'])
+                self.assertEqual(parsed[marker + 5:], args[marker:])
 
 
 class StreamlinkStageTests(unittest.TestCase):
@@ -85,7 +231,19 @@ class PySideCopyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'PySide6'
             destination = Path(tmp) / 'copy'
-            removed = ['Qt/plugins/imageformats/libqpdf.so', 'Qt/plugins/imageformats/kimg_jxr.so',
+            removed = ['Qt/plugins/designer/libqwebengineview.so',
+                       'Qt/plugins/egldeviceintegrations/libqeglfs-kms-integration.so',
+                       'Qt/plugins/qmltooling/libqmldbg.so', 'Qt/plugins/sqldrivers/libqsqlmysql.so',
+                       'Qt/qml/QtQuick/Pdf/libpdfquickplugin.so',
+                       'Qt/qml/QtQuick/Scene2D/plugin.so', 'Qt/qml/QtQuick/Scene3D/plugin.so',
+                       'Qt/qml/QtQml/StateMachine/plugin.so',
+                       'Qt/plugins/platforminputcontexts/libqtvirtualkeyboardplugin.so',
+                       'Qt/qml/QtQuick/VirtualKeyboard/libqtvkbplugin.so',
+                       'Qt/qml/QtWayland/Compositor/IviApplication/plugin.so',
+                       'Qt/qml/QtWayland/Compositor/PresentationTime/plugin.so',
+                       'Qt/qml/QtWayland/Compositor/WlShell/plugin.so',
+                       'Qt/qml/QtWayland/Compositor/XdgShell/plugin.so',
+                       'Qt/plugins/imageformats/libqpdf.so', 'Qt/plugins/imageformats/kimg_jxr.so',
                        'Qt/plugins/platforms/libqeglfs.so', 'Qt/plugins/styles/breeze6.so',
                        'Qt/plugins/platformthemes/libqgtk3.so',
                        'Qt/plugins/wayland-decoration-client/libbradient.so', 'QtQml.abi3.so', 'QtQuick.pyi',
@@ -105,7 +263,11 @@ class PySideCopyTests(unittest.TestCase):
                     'Qt/lib/libQt6DBus.so.6', 'Qt/lib/libQt6Svg.so.6',
                     'Qt/plugins/platforms/libqxcb.so', 'Qt/plugins/platforms/libqoffscreen.so',
                     'Qt/plugins/platforms/libqwayland-egl.so', 'Qt/plugins/imageformats/libqjpeg.so',
-                    'Qt/plugins/platformthemes/libqxdgdesktopportal.so')
+                    'Qt/plugins/platformthemes/libqxdgdesktopportal.so',
+                    'Qt/plugins/platforminputcontexts/libcomposeplatforminputcontextplugin.so',
+                    'Qt/plugins/platforminputcontexts/libibusplatforminputcontextplugin.so',
+                    'Qt/plugins/wayland-graphics-integration-client/libwayland-egl.so',
+                    'Qt/qml/QtQuick/Controls/plugin.so')
             for name in (*removed, *kept, '__pycache__/cached.pyc', 'tests/test_example.py'):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)

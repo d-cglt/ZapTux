@@ -9,6 +9,109 @@ export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ZAPTUX_LIBMPV="$HERE/usr/lib/libmpv.so.2"
 export QT_PLUGIN_PATH="$HERE/usr/qt-plugins"
 unset QT_QPA_PLATFORM_PLUGIN_PATH
+
+# Use one CA file for OpenSSL, Requests and mpv. Default hashed-only roots
+# are not included; administrators must put them in a combined CA bundle.
+# Explicit CA directories cannot be represented by mpv and are rejected.
+if ! trust=$("$HERE/usr/bin/python3" -S - "$HERE/usr/lib/streamlink-site/certifi/cacert.pem" <<'PY'
+import sys
+# With -S, remove stdin's current-directory entry before importing anything.
+sys.path.pop(0)
+import os
+import ssl
+
+
+def usable_file(path):
+    if not path:
+        return False
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=path)
+        return context.cert_store_stats()['x509'] > 0
+    except (OSError, ssl.SSLError):
+        return False
+
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def default_exists(path):
+    if not path:
+        return False
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        fail('cannot inspect default CA path; set SSL_CERT_FILE to a valid combined CA bundle: ' + str(exc))
+
+
+try:
+    defaults = ssl.get_default_verify_paths()
+    env = os.environ
+    if env.get('OPENSSL_CONF'):
+        fail('an explicit OPENSSL_CONF cannot be translated safely')
+    if env.get('SSL_CERT_DIR'):
+        fail('SSL_CERT_DIR cannot be represented by mpv; use a combined CA file instead')
+
+    path = env.get('SSL_CERT_FILE')
+    if path:
+        if not usable_file(path):
+            fail('SSL_CERT_FILE must name a readable CA bundle')
+    else:
+        # Prefer the host's maintained bundle over the build host's compiled
+        # OpenSSL paths or certifi, including when a default capath exists.
+        path = next((p for p in (
+            '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt',
+            '/etc/ssl/ca-bundle.pem', '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem',
+            '/etc/ssl/cert.pem', defaults.cafile, defaults.openssl_cafile) if usable_file(p)), None)
+        if not path:
+            # Python reports absent or unreadable defaults as None. Check the
+            # compiled paths too before substituting a different trust store.
+            default_file = defaults.cafile or defaults.openssl_cafile
+            default_dir = defaults.capath or defaults.openssl_capath
+            if default_exists(default_file):
+                fail('default CA file is unusable; set SSL_CERT_FILE to a valid combined CA bundle')
+            if default_exists(default_dir):
+                try:
+                    with os.scandir(default_dir) as entries:
+                        if next(entries, None) is not None:
+                            fail('default CA directory is nonempty; set SSL_CERT_FILE to a valid combined CA bundle')
+                except OSError as exc:
+                    fail('cannot inspect default CA directory; set SSL_CERT_FILE to a valid combined CA bundle: ' + str(exc))
+            path = sys.argv[1] if usable_file(sys.argv[1]) else None
+        if not path:
+            fail('no usable CA bundle was found')
+
+    if '\n' in path or '\r' in path:
+        fail('CA file path contains a newline')
+    for name in ('REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
+        if env.get(name) and not os.path.samefile(path, env[name]):
+            fail(name + ' must name the same CA file as OpenSSL and mpv')
+    print(path)
+except (OSError, ssl.SSLError, ValueError) as exc:
+    print('ZapTux: TLS trust configuration error: ' + str(exc), file=sys.stderr)
+    sys.exit(1)
+PY
+); then
+    echo 'ZapTux: unable to establish a consistent TLS CA file; refusing to launch.' >&2
+    exit 1
+fi
+if [ -z "$trust" ]; then
+    echo 'ZapTux: TLS trust probe returned no CA file; refusing to launch.' >&2
+    exit 1
+fi
+SSL_CERT_FILE=$trust
+# Prevent OpenSSL from adding default directory roots that mpv cannot use.
+SSL_CERT_DIR=
+export SSL_CERT_FILE SSL_CERT_DIR
+if [ -z "${REQUESTS_CA_BUNDLE:-}" ]; then
+    REQUESTS_CA_BUNDLE=$trust
+    export REQUESTS_CA_BUNDLE
+fi
 if [ "${1:-}" = "--package-check" ]; then
     exec "$HERE/usr/bin/python3" "$HERE/usr/share/zaptux-package-check.py"
 fi
