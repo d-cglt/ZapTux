@@ -1,5 +1,36 @@
 # Candidate source and license review — not clearance
 
+## 0.0.2 candidate review (not cleared)
+
+The local candidate's payload inventory and review leads are in the ignored
+`build/0.0.2-license-review-no-xattrs/` (3,828 regular files; extraction omitted
+xattrs). Twenty cached Streamlink dependency wheels, with hashes and comparison
+results, are preserved in `build/0.0.2-wheel-review/`; their package members
+match the stage, but download provenance and exact corresponding sources have
+not been independently established. The exact bundled Streamlink stage matches
+its local stage after builder exclusions. These local directories are not a
+recipient notice bundle or source offer.
+
+The 0.0.2 candidate's mpv CLI and libmpv match the prior local LGPL-mode stage;
+selected FFmpeg and runtime bytes also match retained build inputs. This is not
+a complete dependency or source audit. In particular, pycountry metadata and
+its bundled data copyright differ on LGPL version language, and the lxml wheel
+includes additional native libraries whose source, linking and notices need
+review. Qt/PySide, mpv, FFmpeg and runtime replacement obligations, all other
+native components, codec considerations, and exact recipient source delivery
+remain open. The current SVG Repo-derived logo's original author, page and terms
+remain unknown; the generated static clip's exact audio provenance also needs
+confirmation. Seek qualified advice where appropriate.
+
+Privacy inspection found build-account home paths in runtime `.rodata` of both
+mpv binaries, including the configured prefix; stripping debug symbols alone
+will not remove them. A candidate scan produced many untriaged third-party
+matches; inspected high-priority examples were service constants, test URLs or
+key-format code, not confirmed personal credentials. The artifact has not been
+privacy-cleared. A neutral-prefix mpv rebuild was attempted but did not complete;
+see `build/0.0.2-mpv-private-review/build.log`. No replacement binary or new
+AppImage was produced.
+
 ## Streamlink packaging (local candidate, not cleared)
 
 On 2026-12-18 the local `build/ZapTux-0.0.2-beta-lgpl-x86_64.AppImage`
