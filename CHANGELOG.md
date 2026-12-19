@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.0.2 beta candidate — not yet released
+## 0.0.2 (beta)
 
 - Enable dynamic software-rendering resize in the app, debounced to the viewing area's physical pixels and bounded to 3840 per dimension and 3840 × 2160 pixels total. YouTube quality affects source selection independently of frame size. The widget API retains its fixed default and fixed per-load overrides. Each worker reserves about 31.6 MiB of frame storage before launch (about 94.9 MiB for three); reservation can fail. Desktop behavior, fidelity and sustained performance are unverified.
 
 - Race direct mpv and an optional isolated Streamlink candidate for direct YouTube `/live` URLs only, preserving the previous channel during loading where possible. Retry up to five rounds; handoff errors are terminal. The source launcher can detect a local Streamlink stage; see [README.md](README.md) for dependencies and limitations. Real desktop playback remains unverified.
-- A local 0.0.2 AppImage passed host package checks but is not released. Clean-system compatibility, desktop playback and artifact-specific dependency, source and licensing review remain open; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+- Bundle mpv, yt-dlp, Streamlink, Node and the yt-dlp EJS components in the x86-64 AppImage. Ubuntu 22.04 and Fedora 45 container checks and an offline Ubuntu VM playback and digital-audio test passed; broader desktop compatibility remains unverified. Artifact-specific dependency, source, license and privacy review remains incomplete; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 
 - Select channels with numeric keys and see the entered number in the banner; selection occurs after a one-second pause. F2 chooses a random channel. Application volume is remembered between sessions.
 

@@ -2,7 +2,7 @@
 
 ## Ubuntu/Fedora local testing build — 2026-12-19
 
-The Ubuntu-baseline local testing artifact has SHA-256 `fab205e8943a225d242fdc90e557b921069f7bb2b9916183ff00a323e24c4ffd`. It passed isolated Ubuntu and Fedora package checks, synthetic EJS solver tests, selected public-stream checks and an offline Ubuntu VM digital-audio test; the exact scope and limitations are in `build/ubuntu-2204-verified-candidate-20261219/RESULTS.md`. This is not a release artifact or distribution clearance.
+The Ubuntu-baseline local testing artifact has SHA-256 `fab205e8943a225d242fdc90e557b921069f7bb2b9916183ff00a323e24c4ffd`. It passed isolated Ubuntu and Fedora package checks, synthetic EJS solver tests, selected public-stream checks and an offline Ubuntu VM digital-audio test; the exact scope and limitations are in `build/ubuntu-2204-verified-candidate-20261219/RESULTS.md`. This artifact was selected for the private 0.0.2 beta release with further review postponed; these results do not constitute distribution clearance.
 
 The build records wheel and source hashes, APT versions and downloaded archives, and selected notices. The base image and APT versions are not locked, and those records do not independently authenticate inputs or establish complete corresponding source, recipient notices, replacement/relinking rights or asset provenance.
 

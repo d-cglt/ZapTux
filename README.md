@@ -2,13 +2,13 @@
 
 ZapTux is a keyboard-driven virtual TV for Linux. Create a channel lineup from local files and folders, online streams, and supported YouTube playlists and channel uploads. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for current status.
 
-## 0.0.2 beta candidate
+## 0.0.2 beta
 
-The changes described here are **in development, not yet released or cleared for distribution**. The published 0.0.1 AppImage predates them. Real desktop playback, clean-system compatibility and distribution review remain open.
+The x86-64 AppImage bundles mpv/libmpv, yt-dlp and Streamlink; they do not need to be installed separately. Playback still depends on the source, network, drivers and system compatibility.
 
-[packaging/BUILDING.txt](packaging/BUILDING.txt) describes the experimental Ubuntu 22.04 x86_64 baseline recipe and the host-derived builder; `build/` outputs and local review materials are not included in a fresh checkout. A newer Ubuntu-baseline testing build passed package checks in Ubuntu 22.04 and Fedora 45 containers, an offline Ubuntu VM playback and digital-audio test, and instrumented online playback checks on both systems. Its recorded input hashes do not authenticate their provenance; it is not cleared for distribution. Physical desktop and audible-audio behavior, native Wayland and broader Linux compatibility remain unverified. Before distribution, complete the artifact-specific dependency, source and license review in [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+[packaging/BUILDING.txt](packaging/BUILDING.txt) describes the experimental Ubuntu 22.04 x86_64 baseline recipe and the host-derived builder; `build/` outputs and local review materials are not included in a fresh checkout. The Ubuntu-baseline 0.0.2 build passed package checks in Ubuntu 22.04 and Fedora 45 containers, an offline Ubuntu VM playback and digital-audio test, and instrumented online playback checks on both systems. These checks do not establish compatibility on all installations: physical desktop and audible-audio behavior, native Wayland and broader Linux compatibility remain unverified. Input provenance and artifact-specific dependency, source, license and privacy review remain incomplete; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 
-The current packaging recipe supplies yt-dlp, `yt-dlp-ejs` and Node; its yt-dlp wrapper selects the bundled Node, ignores yt-dlp configuration and disables remote component downloads. This policy applies to packaged launches, not source launches. The current testing build passed an offline solver check and extracted a public YouTube watch page in both test containers. A test live race loaded video in both; service restrictions and availability can still prevent playback.
+The current packaging recipe supplies yt-dlp, `yt-dlp-ejs` and Node; its yt-dlp wrapper selects the bundled Node, ignores yt-dlp configuration and disables remote component downloads. This policy applies to packaged launches, not source launches. The 0.0.2 build passed an offline solver check and extracted a public YouTube watch page in both test containers. A test live race loaded video in both; service restrictions and availability can still prevent playback.
 
 ## Run from source
 
