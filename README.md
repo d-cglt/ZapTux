@@ -6,7 +6,7 @@ ZapTux is a keyboard-driven virtual TV for Linux. Create a channel lineup from l
 
 The changes described here are a **candidate, not yet released**. A local 0.0.2 AppImage passed host package checks, but real desktop playback, clean-system compatibility and distribution review remain unverified. The published 0.0.1 AppImage predates these changes.
 
-[packaging/BUILDING.txt](packaging/BUILDING.txt) describes the host-derived build recipe; `build/` outputs and local review materials are not included in a fresh checkout. Earlier x86-64 candidates were tested on the development machine running Fedora 45 KDE, but failed on Ubuntu 22.04 and Alpine. Clean-system installation and broader Linux compatibility remain unverified. Before distributing a new build, complete the artifact-specific dependency, source and license review in [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+[packaging/BUILDING.txt](packaging/BUILDING.txt) describes the host-derived build recipe; `build/` outputs and local review materials are not included in a fresh checkout. The Fedora-derived candidate failed on Ubuntu 22.04 and Alpine. A separate Ubuntu 22.04-baseline experiment has passed isolated Ubuntu and Fedora package checks and a simulated Ubuntu X11 playback test, but is not a release build. Clean native-desktop installation, audio, online playback and broader Linux compatibility remain unverified. Before distributing a new build, complete the artifact-specific dependency, source and license review in [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
 
 ## Run from source
 

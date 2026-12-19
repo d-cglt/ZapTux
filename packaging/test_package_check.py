@@ -1,6 +1,9 @@
-"""Regression tests for the packaged video decode smoke check."""
+"""Regression tests for packaged video decode and Python import checks."""
 
 import importlib.util
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +34,25 @@ class VideoDecodeTests(unittest.TestCase):
             (Path(directory) / '00000001.png').write_bytes(b'frame')
         with patch.object(package_check.subprocess, 'run', side_effect=run):
             package_check.check_video_decode(Path('fixture.mp4'))
+
+
+class PythonImportTests(unittest.TestCase):
+    def test_child_ignores_working_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good, bad = root / 'good', root / 'bad'
+            bad.mkdir()
+            (bad / 'app.py').write_text('raise RuntimeError("imported working directory")\n')
+            for name in ('app/main.py', 'app/offline_probe.py', 'mpv_handoff/worker.py', 'setup_ui/dialog.py'):
+                path = good / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            with patch.object(package_check.subprocess, 'run') as run:
+                package_check.check_python_imports()
+            command = run.call_args.args[0]
+            self.assertEqual(run.call_args.kwargs, {'check': True, 'timeout': 15})
+            env = dict(os.environ, PYTHONPATH=str(good))
+            subprocess.run(command, cwd=bad, env=env, check=True, timeout=15)
 
 
 if __name__ == '__main__':

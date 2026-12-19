@@ -21,6 +21,15 @@ def check_video_decode(media):
             raise RuntimeError('mpv did not produce a decoded video frame')
 
 
+def check_python_imports():
+    # Remove the implicit -c working-directory entry on Python 3.10 too.
+    # This is not general safe-path protection: other path entries are retained.
+    script = ("import sys; "
+              "sys.path[:] = [p for p in sys.path if p != '']; "
+              "import app.main, app.offline_probe, mpv_handoff.worker, setup_ui.dialog")
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=15)
+
+
 def main():
     from PySide6.QtCore import qVersion
 
@@ -52,9 +61,7 @@ def main():
     subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
                     '-of', 'default=nw=1', str(media)], check=True, timeout=15)
     check_video_decode(media)
-    subprocess.run([sys.executable, '-P', '-c',
-                    'import app.main, app.offline_probe, mpv_handoff.worker, setup_ui.dialog'],
-                   check=True, timeout=15)
+    check_python_imports()
     print('Local media decode and Python child process: OK', flush=True)
     print('Package check passed', flush=True)
 

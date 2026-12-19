@@ -1,5 +1,11 @@
 # Candidate source and license review — not clearance
 
+## Ubuntu 22.04 baseline experiment — 2026-12-19
+
+A separate local experimental AppImage, SHA-256 `f92a9e9ee5b58bae86fdc4bbe18936e8bbb8033bf34a3246ee79434245d41e2d`, passed offline Ubuntu 22.04 and Fedora 45 container package checks and a private Ubuntu X11 playback test using null audio. Local fixtures exercised its mpv yt-dlp hook and Streamlink-to-mpv pipe; the normal FUSE package check passed on the development host with Fontconfig warnings. This artifact was built with an experimental packaging source copy: Qt plugin pruning remains unreviewed and has not been merged, while the Python 3.10 package-check compatibility change is tracked. Logs, inputs and limitations are retained under `build/ubuntu-2204-experiment-2-20261219/RESULTS.md`.
+
+This is not distribution clearance. APT archives and exact sources were not fully retained or authenticated; Node was checked against a checksum from the same download source; runtime provenance, FFmpeg and other licenses, corresponding sources, notices, build paths and bundled allocator attribution need review. Real desktop, audible audio, Wayland and online services remain unverified. The mpv non-GPL build setting does not by itself establish the license status of its dependency stack.
+
 ## 0.0.2 local testing build — 2026-12-19
 
 The new local-testing AppImage, SHA-256 `812ffda8fb38e5da39f95ad07236af879fd6f9265a5a57a20cb0d1aaac58ff7e`, passed normal and extract-and-run host package checks. It is not the final release artifact. A bounded comparison against the older reviewed candidate found the same 3,828 regular-file paths, with six application code or documentation files changed; the runtime prefix and all 1,865 Streamlink-stage files were byte-identical. Extraction omitted xattrs and filesystem metadata was not compared. Details and per-file hashes are retained locally under `build/0.0.2-comparison-20261219/`.
