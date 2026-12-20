@@ -2,6 +2,19 @@
 
 ## 0.0.2 (beta)
 
+### Replacement
+
+The following changes are in the replacement for the privately released 0.0.2, not in the original release. The replacement passed a package check and Ubuntu Xvfb checks of playback, resizing and options persistence; physical-desktop testing and the artifact-specific audit remain incomplete. Its application runtime matches the previously user-tested Auto 30 FPS build, but Qt PrintSupport has been removed and mpv was compiled with Wayland, EGL and JPEG disabled. See [ROADMAP.md](ROADMAP.md) for its hash and verification status.
+
+- For new configurations, enable borderless windowed mode and shuffle for newly imported folders and playlists, deactivate channels after three counted offline days, and check eligible active offline channels every three days while running. Deactivated channels require manual reactivation. Existing settings and legacy missing-field behavior are preserved.
+
+- Add rendering-resolution caps and adaptive Auto modes, which can lower the render size when GUI throughput is below 95% of the source frame rate or 30 FPS, whichever is lower. This does not cap playback FPS. Auto can retry per video or retain its cap until restart. An optional overlay shows actual render dimensions, GUI FPS and its percentage of the reported source FPS; this is not physical presentation FPS.
+- Fix discovery and YouTube session workers on the bundled Python 3.10 runtime.
+
+### Original 0.0.2 release
+
+The following notes and test results describe the original private release, not verification of the replacement.
+
 - Enable dynamic software-rendering resize in the app, debounced to the viewing area's physical pixels and bounded to 3840 per dimension and 3840 × 2160 pixels total. YouTube quality affects source selection independently of frame size. The widget API retains its fixed default and fixed per-load overrides. Each worker reserves about 31.6 MiB of frame storage before launch (about 94.9 MiB for three); reservation can fail. Desktop behavior, fidelity and sustained performance are unverified.
 
 - Race direct mpv and an optional isolated Streamlink candidate for direct YouTube `/live` URLs only, preserving the previous channel during loading where possible. Retry up to five rounds; handoff errors are terminal. The source launcher can detect a local Streamlink stage; see [README.md](README.md) for dependencies and limitations. Real desktop playback remains unverified.

@@ -61,6 +61,44 @@ class Video(QWidget):
         self.stopped = False
         self.defer_shutdown = False
         self.volume = 100
+        self.render_resolution = 'auto'
+        self.render_resolution_calls = []
+        self._session_render_cap = None
+        self.metrics_enabled = False
+        self.metrics_enabled_calls = []
+        self.metrics_samples = 0
+        self.metrics = self.empty_metrics()
+
+    @staticmethod
+    def empty_metrics():
+        return {'enabled': False, 'player_epoch': 0, 'elapsed_seconds': 0.0,
+                'frame_notifications': 0, 'coalesced_notifications': 0, 'gui_acquired_frames': 0,
+                'gui_acquired_fps': 0.0, 'window_seconds': 0.0, 'window_gui_acquired_frames': 0,
+                'window_gui_acquired_fps': 0.0, 'source_fps': None, 'target_fps': None, 'efficiency_percent': None,
+                'render_size': None}
+
+    def set_render_resolution(self, value):
+        self.render_resolution_calls.append(value)
+        if value != self.render_resolution:
+            self._session_render_cap = None
+        self.render_resolution = value
+
+    def get_session_render_cap(self):
+        return self._session_render_cap
+
+    def restore_session_render_cap(self, cap):
+        self._session_render_cap = cap
+
+    def set_render_metrics_enabled(self, enabled):
+        self.metrics_enabled_calls.append(enabled)
+        if enabled and not self.metrics_enabled:
+            self.metrics = self.empty_metrics()
+        self.metrics_enabled = enabled
+        self.metrics['enabled'] = enabled
+
+    def sample_render_metrics(self):
+        self.metrics_samples += 1
+        return dict(self.metrics)
 
     @property
     def status(self):

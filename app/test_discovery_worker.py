@@ -226,6 +226,29 @@ class DiscoveryWorkerTests(unittest.TestCase):
         self.assertIsNone(worker._loop)
         self.assertIsNone(worker._task)
 
+    def test_worker_runs_without_asyncio_runner(self):
+        caller = threading.get_ident()
+        observed, results = [], []
+
+        async def directory(source):
+            observed.append((threading.get_ident(), asyncio.get_running_loop(), source))
+            return self.media
+
+        worker = DiscoveryWorker(1, self.channel, 'directory', self.cache)
+        worker.result.connect(lambda *args: results.append(args), Qt.ConnectionType.DirectConnection)
+        with patch.dict(asyncio.__dict__), patch('app.discovery_worker.Discovery') as service:
+            asyncio.__dict__.pop('Runner', None)
+            service.return_value.directory.side_effect = directory
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+        self.assertEqual(results, [(1, self.media, None)])
+        self.assertEqual(len(observed), 1)
+        self.assertNotEqual(observed[0][0], caller)
+        self.assertTrue(observed[0][1].is_closed())
+        self.assertEqual(observed[0][2], self.channel.source)
+        self.assertIsNone(worker._loop)
+        self.assertIsNone(worker._task)
+
     def test_disk_operations_share_executor_off_worker_thread(self):
         operations, discovery_threads = [], []
         original = self.cache._operation

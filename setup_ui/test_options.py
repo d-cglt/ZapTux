@@ -19,17 +19,20 @@ APP = QApplication.instance() or QApplication([])
 
 
 class OptionsTests(unittest.TestCase):
-    def test_old_settings_default_and_save(self):
+    def test_missing_settings_default_and_save(self):
         settings = {"fullscreen": True, "other": {"value": 3}}
         dialog = SetupDialog(settings)
         tabs = dialog.findChild(QTabWidget)
         assert tabs is not None
         self.assertIn("Options", [tabs.tabText(i) for i in range(tabs.count())])
-        self.assertEqual(dialog.auto_remove_after.value(), 0)
-        self.assertEqual(dialog.offline_check_interval_days.value(), 0)
+        self.assertEqual(dialog.auto_remove_after.value(), 3)
+        self.assertEqual(dialog.offline_check_interval_days.value(), 3)
         self.assertEqual(dialog.youtube_max_height.currentData(), 0)
+        self.assertEqual(dialog.render_resolution.currentData(), "auto")
+        self.assertFalse(dialog.playback_diagnostics.isChecked())
         self.assertFalse(dialog.startup_channel_number.isEnabled())
-        self.assertFalse(dialog.borderless_windowed.isChecked())
+        self.assertTrue(dialog.borderless_windowed.isChecked())
+        self.assertTrue(dialog.import_shuffle.isChecked())
         self.assertEqual(dialog.borderless_windowed.text(), 'Borderless when windowed')
         dialog.accept()
         result = dialog.result_settings()
@@ -39,17 +42,38 @@ class OptionsTests(unittest.TestCase):
             "always_on_top", "import_shuffle", "aspect_ratio", "borderless_windowed", "auto_remove_after", "banner_mode")}, {
                 "startup_window": "last", "startup_channel": "last",
                 "startup_channel_number": 1, "always_on_top": False,
-                "import_shuffle": False, "aspect_ratio": "16:9", "borderless_windowed": False,
-                                "auto_remove_after": 0, "banner_mode": "auto"})
+                "import_shuffle": True, "aspect_ratio": "16:9", "borderless_windowed": True,
+                                "auto_remove_after": 3, "banner_mode": "auto"})
         self.assertEqual(settings, {"fullscreen": True, "other": {"value": 3}})
         self.assertFalse(result["auto_renumber"])
-        self.assertEqual(result["offline_check_interval_days"], 0)
+        self.assertEqual(result["offline_check_interval_days"], 3)
         self.assertEqual(result["youtube_max_height"], 0)
+        self.assertEqual(result["render_resolution"], "auto")
+        self.assertIs(result["playback_diagnostics"], False)
         self.assertTrue(result["fullscreen"])
         result["other"]["value"] = 4
         saved_again = dialog.result_settings()
         assert saved_again is not None
         self.assertEqual(saved_again["other"]["value"], 3)
+
+    def test_standalone_defaults_and_explicit_values_are_preserved(self):
+        defaults = {"borderless_windowed": True, "import_shuffle": True,
+                    "auto_remove_after": 3, "offline_check_interval_days": 3}
+        legacy_values = {"borderless_windowed": False, "import_shuffle": False,
+                         "auto_remove_after": 0, "offline_check_interval_days": 0}
+        for settings, expected in (({}, defaults), (legacy_values, legacy_values), (defaults, defaults)):
+            with self.subTest(settings=settings):
+                original = deepcopy(settings)
+                dialog = SetupDialog(settings)
+                self.assertEqual(dialog.borderless_windowed.isChecked(), expected["borderless_windowed"])
+                self.assertEqual(dialog.import_shuffle.isChecked(), expected["import_shuffle"])
+                self.assertEqual(dialog.auto_remove_after.value(), expected["auto_remove_after"])
+                self.assertEqual(dialog.offline_check_interval_days.value(), expected["offline_check_interval_days"])
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual({key: result[key] for key in expected}, expected)
+                self.assertEqual(settings, original)
 
     def test_existing_values_and_save_controls(self):
         settings = {"startup_window": "fullscreen", "startup_channel": "channel",
@@ -148,6 +172,56 @@ class OptionsTests(unittest.TestCase):
         dialog.reject()
         self.assertIsNone(dialog.result_settings())
 
+    def test_render_resolution_load_save_invalid_and_cancel(self):
+        choices = [("Auto (each video)", "auto"), ("Auto (until restart)", "auto_session"),
+                   ("720p", "720p"), ("1080p", "1080p"),
+                   ("1440p", "1440p"), ("2160p", "2160p")]
+        for label, value in choices:
+            with self.subTest(value=value):
+                settings = {"render_resolution": value, "youtube_max_height": 480}
+                dialog = SetupDialog(settings)
+                self.assertEqual(dialog.render_resolution.currentText(), label)
+                self.assertEqual(dialog.render_resolution.currentData(), value)
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual(result["render_resolution"], value)
+                self.assertEqual(result["youtube_max_height"], 480)
+                self.assertEqual(settings, {"render_resolution": value, "youtube_max_height": 480})
+        for value in ("", "Auto", "480p", 720, True, None, [], {}):
+            with self.subTest(invalid=value):
+                self.assertEqual(SetupDialog({"render_resolution": value}).render_resolution.currentData(), "auto")
+        dialog = SetupDialog({})
+        self.assertEqual([(dialog.render_resolution.itemText(i), dialog.render_resolution.itemData(i))
+                          for i in range(dialog.render_resolution.count())], choices)
+        self.assertIn("adaptive cap across channels and videos until the application restarts", dialog.render_resolution.toolTip())
+        dialog.render_resolution.setCurrentIndex(dialog.render_resolution.findData("auto_session"))
+        dialog.accept()
+        result = dialog.result_settings()
+        assert result is not None
+        self.assertEqual(result["render_resolution"], "auto_session")
+        dialog = SetupDialog({})
+        dialog.render_resolution.setCurrentIndex(dialog.render_resolution.findData("1080p"))
+        dialog.reject()
+        self.assertIsNone(dialog.result_settings())
+
+    def test_playback_diagnostics_load_save_and_cancel(self):
+        for value in (False, True):
+            with self.subTest(value=value):
+                settings = {"playback_diagnostics": value}
+                dialog = SetupDialog(settings)
+                self.assertEqual(dialog.playback_diagnostics.isChecked(), value)
+                dialog.playback_diagnostics.setChecked(not value)
+                dialog.accept()
+                self.assertEqual(dialog.result_settings()["playback_diagnostics"], not value)
+                self.assertEqual(settings["playback_diagnostics"], value)
+        for value in (0, 1, "true", None):
+            self.assertFalse(SetupDialog({"playback_diagnostics": value}).playback_diagnostics.isChecked())
+        dialog = SetupDialog({})
+        dialog.playback_diagnostics.setChecked(True)
+        dialog.reject()
+        self.assertIsNone(dialog.result_settings())
+
     def test_borderless_toggle_preserves_aspect(self):
         for aspect in ("16:9", "4:3"):
             with self.subTest(aspect=aspect):
@@ -177,7 +251,8 @@ class OptionsTests(unittest.TestCase):
                             if button.text() == "Renumber"]
         self.assertEqual(len(renumber_buttons), 1)
         self.assertFalse(page.isAncestorOf(renumber_buttons[0]))
-        for checkbox in (dialog.borderless_windowed, dialog.always_on_top, dialog.import_shuffle):
+        for checkbox in (dialog.borderless_windowed, dialog.always_on_top, dialog.import_shuffle,
+                         dialog.playback_diagnostics):
             _row, role = cast(tuple[int, QFormLayout.ItemRole], options.getWidgetPosition(checkbox))
             self.assertEqual(role, QFormLayout.ItemRole.FieldRole)
         for spinbox in (dialog.auto_remove_after, dialog.offline_check_interval_days):
@@ -197,6 +272,9 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual([dialog.aspect_ratio.itemData(i) for i in range(dialog.aspect_ratio.count())], ["16:9", "4:3"])
         self.assertEqual([(dialog.banner_mode.itemText(i), dialog.banner_mode.itemData(i)) for i in range(dialog.banner_mode.count())],
                          [("Auto-hide", "auto"), ("Always shown", "always")])
+        label = options.labelForField(dialog.render_resolution)
+        assert isinstance(label, QLabel)
+        self.assertEqual(label.text(), "Rendering resolution")
         label = options.labelForField(dialog.banner_mode)
         assert isinstance(label, QLabel)
         self.assertEqual(label.text(), "Channel banner (Spacebar)")

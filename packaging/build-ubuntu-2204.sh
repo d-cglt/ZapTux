@@ -26,7 +26,7 @@ cp /src/packaging/ubuntu-2204-inputs.sha256 /out/input-sha256.txt
 # cannot otherwise guarantee their targets are covered.
 python3 -I /src/packaging/ubuntu-build-support.py manifest /src > /out/source-sha256.txt
 apt-get update -qq
-packages=(build-essential python3-pip ninja-build pkg-config curl xz-utils squashfs-tools ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libass-dev libpulse-dev libasound2-dev libgl-dev liblua5.2-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0)
+packages=(build-essential python3-pip ninja-build pkg-config curl xz-utils squashfs-tools ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libass-dev libpulse-dev libasound2-dev libgl-dev libegl1 liblua5.2-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0)
 mkdir /out/apt-archives "$work/wheels" "$work/app-python" "$work/streamlink" "$work/meson"
 apt-get install --download-only -y --no-install-recommends "${packages[@]}" > /out/apt-download.log 2>&1
 # Container images commonly delete the archive cache after dpkg runs.

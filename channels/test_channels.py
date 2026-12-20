@@ -49,28 +49,58 @@ class ChannelTests(unittest.TestCase):
         defaults = {'startup_window': 'last', 'startup_channel': 'last',
                     'startup_channel_number': 1, 'always_on_top': False,
                     'import_shuffle': False, 'aspect_ratio': '16:9', 'borderless_windowed': False,
-                    'banner_mode': 'auto', 'youtube_max_height': 0, 'auto_renumber': False}
-        positional = Settings(False, 2, (), (3,))
-        self.assertEqual(Settings.from_dict(legacy), positional)
+                    'banner_mode': 'auto', 'youtube_max_height': 0, 'auto_renumber': False, 'render_resolution': 'auto',
+                                        'playback_diagnostics': False}
+        legacy_settings = Settings.from_dict(legacy)
         self.assertEqual(Settings(False, 2, (), (3,), 'fullscreen', 'channel', 7, True, True, '4:3'),
-                         Settings(False, 2, (), (3,), 'fullscreen', 'channel', 7, True, True, '4:3', False))
+                         Settings(False, 2, (), (3,), 'fullscreen', 'channel', 7, True, True, '4:3', True))
         for field, value in defaults.items():
-            self.assertEqual(getattr(positional, field), value)
+            self.assertEqual(getattr(legacy_settings, field), value)
         options = {'startup_window': 'fullscreen', 'startup_channel': 'channel',
                    'startup_channel_number': 7, 'always_on_top': True,
                    'import_shuffle': True, 'aspect_ratio': '4:3', 'borderless_windowed': True,
-                   'banner_mode': 'always', 'youtube_max_height': 720, 'auto_renumber': True}
+                   'banner_mode': 'always', 'youtube_max_height': 720, 'auto_renumber': True, 'render_resolution': '1080p',
+                                      'playback_diagnostics': True}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
             path.write_text(json.dumps(legacy))
             store = ConfigStore(path)
-            self.assertEqual(store.load(), positional)
+            self.assertEqual(store.load(), legacy_settings)
             settings = Settings(False, 2, (), (3,), **options)
             store.save(settings)
             self.assertEqual(store.load(), settings)
             serialized = json.loads(path.read_text())
             for field, value in options.items():
                 self.assertEqual(serialized[field], value)
+
+    def test_fresh_and_legacy_defaults_and_explicit_saved_values(self):
+        fresh_defaults = {'borderless_windowed': True, 'import_shuffle': True,
+                          'auto_remove_after': 3, 'offline_check_interval_days': 3}
+        legacy_defaults = {'borderless_windowed': False, 'import_shuffle': False,
+                           'auto_remove_after': 0, 'offline_check_interval_days': 0}
+        legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
+        fresh = Settings()
+        loaded_legacy = Settings.from_dict(legacy)
+        for field in fresh_defaults:
+            with self.subTest(fresh_field=field):
+                self.assertEqual(getattr(fresh, field), fresh_defaults[field])
+            with self.subTest(legacy_field=field):
+                self.assertEqual(getattr(loaded_legacy, field), legacy_defaults[field])
+            for value in (legacy_defaults[field], fresh_defaults[field]):
+                with self.subTest(saved_field=field, value=value):
+                    loaded = Settings.from_dict(legacy | {field: value})
+                    self.assertEqual(getattr(loaded, field), value)
+                    for missing in legacy_defaults.keys() - {field}:
+                        self.assertEqual(getattr(loaded, missing), legacy_defaults[missing])
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'config.json')
+            for values in (legacy_defaults, fresh_defaults):
+                with self.subTest(saved=values):
+                    settings = Settings(**values)
+                    store.save(settings)
+                    serialized = json.loads(store.path.read_text())
+                    self.assertEqual({field: serialized[field] for field in values}, values)
+                    self.assertEqual(store.load(), settings)
 
     def test_volume_legacy_default_and_round_trip(self):
         legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
@@ -114,6 +144,18 @@ class ChannelTests(unittest.TestCase):
                     self.assertEqual(json.loads(store.path.read_text())['youtube_max_height'], height)
                     self.assertEqual(store.load(), settings)
 
+    def test_render_resolution_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'config.json')
+            for resolution in ('auto', 'auto_session', '720p', '1080p', '1440p', '2160p'):
+                with self.subTest(resolution=resolution):
+                    settings = Settings(render_resolution=resolution, youtube_max_height=480)
+                    store.save(settings)
+                    persisted = json.loads(store.path.read_text())
+                    self.assertEqual(persisted['render_resolution'], resolution)
+                    self.assertEqual(persisted['youtube_max_height'], 480)
+                    self.assertEqual(store.load(), settings)
+
     def test_legacy_auto_aspect_ratio_is_migrated_on_load(self):
         legacy = {'fullscreen': True, 'last_channel': None, 'channels': [], 'aspect_ratio': 'auto'}
         self.assertEqual(Settings(aspect_ratio='auto').aspect_ratio, 'auto')
@@ -138,7 +180,9 @@ class ChannelTests(unittest.TestCase):
                  'startup_channel_number': (0, 1, 2147483647),
                  'always_on_top': (False, True), 'import_shuffle': (False, True), 'auto_renumber': (False, True),
                  'aspect_ratio': ('16:9', '4:3'), 'borderless_windowed': (False, True),
-                 'banner_mode': ('auto', 'always'), 'youtube_max_height': (0, 144, 240, 360, 480, 720, 1080, 1440, 2160)}
+                 'banner_mode': ('auto', 'always'), 'youtube_max_height': (0, 144, 240, 360, 480, 720, 1080, 1440, 2160),
+                 'render_resolution': ('auto', 'auto_session', '720p', '1080p', '1440p', '2160p'),
+                 'playback_diagnostics': (False, True)}
         invalid = {'startup_window': ('other', None, [], 1),
                    'startup_channel': ('other', None, [], 1),
                    'startup_channel_number': (True, False, 1.0, '1', None, -1, 2147483648),
@@ -146,7 +190,9 @@ class ChannelTests(unittest.TestCase):
                    'import_shuffle': (0, 1, 'false', None), 'auto_renumber': (0, 1, 'false', None),
                    'aspect_ratio': ('other', None, [], 1), 'borderless_windowed': (0, 1, 'false', None),
                    'banner_mode': ('other', '', None, [], 1, True),
-                   'youtube_max_height': (True, False, -1, 1, 360.0, '720', None, [], 2161)}
+                   'youtube_max_height': (True, False, -1, 1, 360.0, '720', None, [], 2161),
+                   'render_resolution': ('', 'Auto', '480p', '720', 720, True, None, [], {}),
+                   'playback_diagnostics': (0, 1, 'false', None, [], {})}
         for field, values in valid.items():
             for value in values:
                 with self.subTest(field=field, value=value):
@@ -309,7 +355,7 @@ class ChannelTests(unittest.TestCase):
 
     def test_offline_check_interval_defaults_validation_and_round_trip(self):
         legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
-        self.assertEqual(Settings().offline_check_interval_days, 0)
+        self.assertEqual(Settings().offline_check_interval_days, 3)
         self.assertEqual(Settings.from_dict(legacy).offline_check_interval_days, 0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'

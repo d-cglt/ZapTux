@@ -230,5 +230,4 @@ class YouTubeSessionWorker(QThread):
                 self._loop = self._task = None
 
     def run(self):
-        with asyncio.Runner() as runner:
-            runner.run(self._prepare())
+        asyncio.run(self._prepare())

@@ -69,16 +69,18 @@ class Settings:
     startup_channel: str = "last"
     startup_channel_number: int = 1
     always_on_top: bool = False
-    import_shuffle: bool = False
+    import_shuffle: bool = True
     aspect_ratio: str = "16:9"
-    borderless_windowed: bool = False
+    borderless_windowed: bool = True
     borderless_geometry: tuple[int, int, int, int] | None = None
-    auto_remove_after: int = 0
-    offline_check_interval_days: int = 0
+    auto_remove_after: int = 3
+    offline_check_interval_days: int = 3
     banner_mode: str = "auto"
     youtube_max_height: int = 0
     auto_renumber: bool = False
     volume: int = 100
+    render_resolution: str = "auto"
+    playback_diagnostics: bool = False
 
     def __post_init__(self):
         if type(self.fullscreen) is not bool:
@@ -98,6 +100,7 @@ class Settings:
             ("startup_channel", {"last", "channel"}),
             ("aspect_ratio", {"auto", "16:9", "4:3"}),
             ("banner_mode", {"auto", "always"}),
+            ("render_resolution", {"auto", "auto_session", "720p", "1080p", "1440p", "2160p"}),
         ):
             value = getattr(self, field)
             if not isinstance(value, str) or value not in choices:
@@ -112,7 +115,7 @@ class Settings:
             raise ValidationError("volume must be an integer from 0 to 100")
         if type(self.offline_check_interval_days) is not int or not 0 <= self.offline_check_interval_days <= 2147483647:
             raise ValidationError("offline_check_interval_days must be a non-negative 32-bit integer")
-        for field in ("always_on_top", "import_shuffle", "borderless_windowed", "auto_renumber"):
+        for field in ("always_on_top", "import_shuffle", "borderless_windowed", "auto_renumber", "playback_diagnostics"):
             if type(getattr(self, field)) is not bool:
                 raise ValidationError(f"{field} must be a boolean")
         geometry = self.borderless_geometry
@@ -131,7 +134,7 @@ class Settings:
         required = {"fullscreen", "last_channel", "channels"}
         optional = {"separators", "startup_window", "startup_channel", "startup_channel_number",
                     "always_on_top", "import_shuffle", "aspect_ratio", "borderless_windowed", "borderless_geometry",
-                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume"}
+                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume", "render_resolution", "playback_diagnostics"}
         if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional:
             raise ValidationError("settings must contain fullscreen, last_channel and channels, with only known optional fields")
         if not isinstance(data["channels"], list):
@@ -146,6 +149,10 @@ class Settings:
                 raise ValidationError("each channel must contain number, name, type and source, with only known optional fields")
             channels.append(Channel(**item))
         options = {key: data[key] for key in optional if key in data}
+        # Missing fields in existing files keep their historical behavior.
+        for key, value in (("import_shuffle", False), ("borderless_windowed", False),
+                           ("auto_remove_after", 0), ("offline_check_interval_days", 0)):
+            options.setdefault(key, value)
         if options.get("aspect_ratio") == "auto":
             options["aspect_ratio"] = "16:9"
         return cls(data["fullscreen"], data["last_channel"], tuple(channels), **options)

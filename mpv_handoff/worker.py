@@ -146,6 +146,29 @@ class Core(Mpv):
         self.check(self._set_property_async(self.handle, request, b'mute', 3, C.byref(flag)))
 
 
+def source_fps(core):
+    """Prefer the nominal source rate; fall back to mpv's measured filter rate.
+
+    The estimate can vary with timestamps, so use it only if container metadata
+    is unavailable or invalid. Neither rate measures display presentation.
+    """
+    for name in (b'container-fps', b'estimated-vf-fps'):
+        try:
+            value = float(core.property_string(name))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value) and value > 0:
+            return value
+    return None
+
+
+def send_render_stats(send, core, request):
+    try:
+        send('render_stats', request=request, source_fps=source_fps(core))
+    except BlockingIOError:
+        pass  # Optional metrics must not delay worker commands or events.
+
+
 def error_event(core, event):
     if event['id'] == 7:
         return {'detail': core.error_string(event['file_error']) if event.get('reason') == 4 else 'playback ended',
@@ -320,6 +343,8 @@ def run(fd, frame_fd):
                     volume_reply = (core.property_string(b'volume'),)
                 if msg['kind'] == 'mute':
                     core.mute(msg['value'], msg['request'])
+                if msg['kind'] == 'render_stats':
+                    send_render_stats(send, core, msg.get('request'))
                 if msg['kind'] == 'resize':
                     target = frame_dimensions(msg['frame_size'])
                     if legacy:

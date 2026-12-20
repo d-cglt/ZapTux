@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ else:
 log = logging.getLogger('zaptux.audio')
 
 MAX_START_PACKET = 32768
+RENDER_HEIGHTS = {'auto': None, 'auto_session': None, '720p': 720, '1080p': 1080, '1440p': 1440, '2160p': 2160}
+AUTO_MODES = ('auto', 'auto_session')
+AUTO_CAPS = (2160, 1440, 1080, 720, 480, 360)
 
 
 def validate_youtube_max_height(value):
@@ -216,7 +220,14 @@ class Player:
 class VideoWidget(QWidget):
     """GUI-thread playback API; dynamic_resize opts into physical-pixel rendering.
 
-    Per-load frame_size overrides remain fixed, even in dynamic mode.
+    Per-load frame_size overrides remain fixed, even in dynamic mode. The render
+    resolution cap applies only to dynamic sizes, not decoding or source quality.
+    Auto starts at full physical size and steps down when a complete two-second
+    GUI-copy observation falls below 95% of the stable source FPS capped at 30.
+    It accepts source rates from 0.1 to 240 fps and restarts the observation if
+    the rate changes by more than 5%. Auto resets the cap for each player;
+    auto_session retains it across players until the render mode changes. Copy
+    throughput is not display presentation FPS.
     extractor_hint is a best-effort per-load label.
     """
     status_changed = Signal(str, object)
@@ -233,6 +244,26 @@ class VideoWidget(QWidget):
         if not isinstance(dynamic_resize, bool):
             raise TypeError('dynamic_resize must be a bool')
         self.dynamic_resize = dynamic_resize
+        self.render_resolution = 'auto'
+        self._render_metrics = {'frame_notifications': 0, 'coalesced_notifications': 0,
+                                'gui_acquired_frames': 0}
+        self._metrics_started = None
+        self._metrics_enabled = False
+        self._metrics_elapsed = 0.0
+        self._metrics_player = None
+        self._metrics_epoch = 0
+        self._metrics_sample = (0.0, 0)
+
+        self._source_request = 0
+        self._source_expected = None
+        self._source_next = 0.0
+        self._source_fps = None
+        self._source_at = None
+        self._copy_times = deque()
+        self._auto_cap = None
+        self._auto_started = None
+        self._auto_source_fps = None
+        self._last_copy_at = None
         self._size_observed = None
         self._size_changed_at = 0
         self._waiting_dynamic = False
@@ -266,6 +297,165 @@ class VideoWidget(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(15)
+
+    def set_render_resolution(self, value):
+        """Set a dynamic render height cap or an adaptive render mode."""
+        if not isinstance(value, str) or value not in RENDER_HEIGHTS:
+            raise ValueError('render resolution must be auto, auto_session, 720p, 1080p, 1440p, or 2160p')
+        if value != self.render_resolution:
+            self.render_resolution = value
+            self._auto_cap = None
+            self._reset_render_metrics()
+            self._size_observed = None
+
+    def get_session_render_cap(self):
+        """Export the in-memory auto_session cap (None means uncapped)."""
+        if self.render_resolution != 'auto_session':
+            raise RuntimeError('session render cap requires auto_session mode')
+        return self._auto_cap
+
+    def restore_session_render_cap(self, cap):
+        """Restore an exported cap in auto_session mode, restarting measurement."""
+        if self.render_resolution != 'auto_session':
+            raise RuntimeError('session render cap requires auto_session mode')
+        if cap is not None and (type(cap) is not int or cap not in AUTO_CAPS):
+            raise ValueError('session render cap must be None or an adaptive cap height')
+        self._auto_cap = cap
+        self._reset_render_metrics()
+        self._size_observed = None
+
+    def _reset_render_metrics(self):
+        self._metrics_player = self.current
+        self._metrics_epoch += 1
+        self._render_metrics = {'frame_notifications': 0, 'coalesced_notifications': 0,
+                                'gui_acquired_frames': 0}
+        self._metrics_elapsed = 0.0
+        self._metrics_started = time.monotonic() if self._metrics_enabled and self.current is not None else None
+        self._metrics_sample = (0.0, 0)
+
+        self._source_expected = None
+        self._source_next = 0.0
+        self._source_fps = self._source_at = None
+        self._copy_times.clear()
+        self._reset_auto_observation()
+
+    def _reset_auto_observation(self):
+        self._auto_started = None
+        self._auto_source_fps = None
+        self._copy_times.clear()
+        self._last_copy_at = None
+
+    def _sync_metrics_player(self):
+        if self._metrics_player is not self.current:
+            if self.render_resolution != 'auto_session':
+                self._auto_cap = None
+            self._size_observed = None
+            self._reset_render_metrics()
+
+    def set_render_metrics_enabled(self, enabled):
+        """Enable a fresh measurement interval, or freeze the current snapshot."""
+        if not isinstance(enabled, bool):
+            raise TypeError('enabled must be a bool')
+        self._sync_metrics_player()
+        if enabled and not self._metrics_enabled:
+            self._metrics_enabled = True
+            self._reset_render_metrics()
+        elif not enabled and self._metrics_enabled:
+            if self._metrics_started is not None:
+                self._metrics_elapsed = time.monotonic() - self._metrics_started
+            self._metrics_enabled = False
+            self._metrics_started = None
+            if self.render_resolution not in AUTO_MODES:
+                self._source_expected = None
+                self._source_fps = self._source_at = None
+
+    def render_metrics(self) -> dict[str, Any]:
+        """Snapshot current-player GUI counts, not display presentation rates.
+
+        Acquisitions are shared-frame reads, not necessarily unique or presented
+        frames; coalesced notifications are not mpv drop counts.
+        """
+        self._sync_metrics_player()
+        counts = self._render_metrics or {'frame_notifications': 0, 'coalesced_notifications': 0,
+                                          'gui_acquired_frames': 0}
+        elapsed = (time.monotonic() - self._metrics_started
+                   if self._metrics_started is not None else self._metrics_elapsed)
+        image = self.current.image if self.current is not None else None
+        render_size = (image.width(), image.height()) if isinstance(image, QImage) and not image.isNull() else None
+        return dict(counts, enabled=self._metrics_enabled, player_epoch=self._metrics_epoch,
+                    elapsed_seconds=elapsed, render_size=render_size,
+                    gui_acquired_fps=counts['gui_acquired_frames'] / elapsed if elapsed > 0 else 0.0)
+
+    def sample_render_metrics(self):
+        """Return a snapshot plus GUI acquisitions and FPS since the last sample."""
+        result = self.render_metrics()
+        previous_time, previous_frames = self._metrics_sample
+        duration = max(0.0, result['elapsed_seconds'] - previous_time)
+        frames = result['gui_acquired_frames'] - previous_frames
+        self._metrics_sample = (result['elapsed_seconds'], result['gui_acquired_frames'])
+        fps = frames / duration if duration > 0 else 0.0
+        now = time.monotonic()
+        source = self._source_fps if self._source_at is not None and now - self._source_at <= 2.0 else None
+        result.update(window_seconds=duration, window_gui_acquired_frames=frames,
+                      window_gui_acquired_fps=fps, source_fps=source,
+                      target_fps=min(source, 30.0) if source and self.render_resolution in AUTO_MODES else None,
+                      efficiency_percent=min(100.0, 100.0 * fps / source) if source else None)
+        return result
+
+    def _request_render_stats(self, player):
+        if (player is not self.current or not player.loaded or player.retiring
+                or not (self._metrics_enabled or self.render_resolution in AUTO_MODES)):
+            return
+        now = time.monotonic()
+        if now < self._source_next:
+            return
+        self._source_next = now + 1.0
+        self._source_request += 1
+        self._source_expected = None
+        try:
+            player.send('render_stats', request=self._source_request)
+        except BlockingIOError:
+            return
+        self._source_expected = self._source_request
+
+    def _update_auto(self, now):
+        player = self.current
+        if (self.render_resolution not in AUTO_MODES or not self.dynamic_resize or player is None
+                or not self.isVisible() or self.status[0] != 'loaded' or self.phase is not None
+                or player.dynamic is not True or not player.loaded or player.retiring
+                or self._size_observed != self.frame_size
+                or (player.width, player.height) != self.frame_size
+                or player.resize_wanted != self.frame_size or player.resize_sent != self.frame_size
+                or self._source_fps is None or self._source_at is None
+                or now - self._source_at > 2.0 or self._last_copy_at is None
+                or now - self._last_copy_at > 1.0):
+            self._reset_auto_observation()
+            return
+        # Reset on a significant change rather than comparing a mixed-rate window
+        # against a single, potentially transient, source estimate.
+        if self._auto_source_fps is not None and abs(self._source_fps - self._auto_source_fps) > 0.05 * self._auto_source_fps:
+            self._reset_auto_observation()
+        if self._auto_started is None:
+            self._auto_started = now
+            self._auto_source_fps = self._source_fps
+            self._copy_times.clear()
+            return
+        elapsed = now - self._auto_started
+        if elapsed < 2.0:
+            return
+        assert self._auto_source_fps is not None
+        if len(self._copy_times) / elapsed < 0.95 * min(self._auto_source_fps, 30.0):
+            height = self.frame_size[1]
+            for cap in AUTO_CAPS:
+                if cap < height and (self._auto_cap is None or cap < self._auto_cap):
+                    self._auto_cap = cap
+                    self._size_observed = None
+                    self._reset_auto_observation()
+                    return
+        # Start a fresh, nonoverlapping observation, even at the minimum cap.
+        self._auto_started = now
+        self._auto_source_fps = self._source_fps
+        self._copy_times.clear()
 
     def _status(self, state, detail=None):
         self.status = (state, detail)
@@ -613,8 +803,10 @@ class VideoWidget(QWidget):
             return
         ratio = self.devicePixelRatioF()
         width, height = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+        cap = self._auto_cap if self.render_resolution in AUTO_MODES else RENDER_HEIGHTS[self.render_resolution]
         scale = min(1.0, MAX_DIMENSION / width, MAX_DIMENSION / height,
-                    math.sqrt(MAX_PIXELS / (width * height)))
+                    math.sqrt(MAX_PIXELS / (width * height)),
+                    cap / height if cap is not None else 1.0)
         dimensions = (max(1, int(width * scale)), max(1, int(height * scale)))
         now = time.monotonic()
         if dimensions != self._size_observed:
@@ -623,6 +815,7 @@ class VideoWidget(QWidget):
         if now - self._size_changed_at < 0.1 or dimensions == self.frame_size:
             return
         self.frame_size = dimensions
+        self._reset_auto_observation()
         if self.waiting is not None and self._waiting_dynamic:
             path, offset, loop, _, height = self.waiting
             self.waiting = (path, offset, loop, dimensions, height)
@@ -635,6 +828,7 @@ class VideoWidget(QWidget):
                 player.request_resize(dimensions)
 
     def _tick(self):
+        self._sync_metrics_player()
         self._update_dynamic_size()
         reaped = [p for p in self.retired if p.reap()]
         self.retired = [p for p in self.retired if p not in reaped]
@@ -672,6 +866,10 @@ class VideoWidget(QWidget):
                 for event in player.events():
                     kind = event['kind']
                     if kind == 'frame':
+                        if self._metrics_started is not None and player is self.current:
+                            self._render_metrics['frame_notifications'] += 1
+                            if player.loaded and frame_available:
+                                self._render_metrics['coalesced_notifications'] += 1
                         if player.loaded:
                             frame_available = True
                     elif kind == 'loaded':
@@ -707,6 +905,22 @@ class VideoWidget(QWidget):
                         player.volume = event.get('volume')
                         player.volume_inflight = False
                         log.info('volume acknowledged pid=%s', player.process.pid)
+
+                    elif kind == 'render_stats':
+                        if (player is self.current and self._source_expected is not None
+                                and event.get('request') == self._source_expected):
+                            value = event.get('source_fps')
+                            now = time.monotonic()
+                            if self._source_at is not None and now - self._source_at > 2.0:
+                                self._reset_auto_observation()
+                            # Ignore pathological rates rather than letting an invalid
+                            # estimate drive resizing or overflow ratio calculations.
+                            self._source_fps = (float(value) if type(value) in (int, float)
+                                                and 0.1 <= value <= 240.0 else None)
+                            self._source_at = now if self._source_fps is not None else None
+                            self._source_expected = None
+                            if self._source_fps is None:
+                                self._reset_auto_observation()
                     elif kind == 'mute_ack':
                         player.mute = event.get('mute')
                         log.info('mute acknowledged pid=%s', player.process.pid)
@@ -724,6 +938,7 @@ class VideoWidget(QWidget):
                                 break
                             self._pending_extractor_hint = None
                             old, self.current, self.pending = self.current, self.pending, None
+                            self._sync_metrics_player()
                             self._retire(old, 'handoff_complete', role='current')
                             self.phase = None
                             self._status('loaded')
@@ -734,10 +949,21 @@ class VideoWidget(QWidget):
                     self._flush_volume(player)
                     if player.dynamic is True:
                         player.flush_resize()
+
+                    self._request_render_stats(player)
                 if frame_available and not player.retiring:
                     image = player.frame()
                     player.frame_pending = image is None
                     if image is not None:
+                        if player is self.current:
+                            now = time.monotonic()
+                            if self._last_copy_at is not None and now - self._last_copy_at > 1.0:
+                                self._reset_auto_observation()
+                            self._last_copy_at = now
+                            if self._auto_started is not None:
+                                self._copy_times.append(now)
+                        if self._metrics_started is not None and player is self.current:
+                            self._render_metrics['gui_acquired_frames'] += 1
                         player.has_frame = True
                         if player is self.current:
                             self.frame_changed.emit(image)
@@ -760,6 +986,7 @@ class VideoWidget(QWidget):
                     self.current = None
                     if not self.phase:
                         self._status('error', str(exc))
+        self._update_auto(time.monotonic())
         if self.phase == 'loading' and self.pending and self.pending.loaded and self.pending.has_frame:
             try:
                 if self.current:

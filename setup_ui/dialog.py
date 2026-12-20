@@ -266,17 +266,33 @@ class SetupDialog(QDialog):
         self.borderless_windowed = QCheckBox("Borderless when windowed")
         self.always_on_top = QCheckBox("Always on top")
         self.import_shuffle = QCheckBox("Shuffle newly imported folders and playlists")
+        self.playback_diagnostics = QCheckBox("Playback diagnostics")
         self.auto_remove_after = QSpinBox()
         self.auto_remove_after.setRange(0, 2147483647)
-        auto_remove = settings.get("auto_remove_after", 0)
+        auto_remove = settings.get("auto_remove_after", 3)
         self.auto_remove_after.setValue(auto_remove if type(auto_remove) is int and 0 <= auto_remove <= 2147483647 else 0)
         self.offline_check_interval_days = QSpinBox()
         self.offline_check_interval_days.setRange(0, 2147483647)
-        interval = settings.get("offline_check_interval_days", 0)
+        interval = settings.get("offline_check_interval_days", 3)
         self.offline_check_interval_days.setValue(interval if type(interval) is int and 0 <= interval <= 2147483647 else 0)
         self.aspect_ratio = QComboBox()
         for label, value in (("16:9", "16:9"), ("4:3", "4:3")):
             self.aspect_ratio.addItem(label, value)
+        self.render_resolution = QComboBox()
+        for label, value in (("Auto (each video)", "auto"), ("Auto (until restart)", "auto_session"),
+                             ("720p", "720p"), ("1080p", "1080p"),
+                             ("1440p", "1440p"), ("2160p", "2160p")):
+            self.render_resolution.addItem(label, value)
+        self.render_resolution.setToolTip(
+            "Caps the physical render height while preserving aspect ratio. Auto reduces it when "
+            "measured GUI frame rate stays below 95% of the source rate or 30 fps, whichever is lower. "
+            "Auto (each video) starts fresh for each video; Auto (until restart) keeps the "
+            "adaptive cap across channels and videos until the application restarts. "
+            "Separate from YouTube source quality. Applies after saving."
+        )
+        resolution = settings.get("render_resolution", "auto")
+        index = self.render_resolution.findData(resolution) if isinstance(resolution, str) else -1
+        self.render_resolution.setCurrentIndex(max(index, 0))
         self.youtube_max_height = QComboBox()
         self.youtube_max_height.setToolTip("Selects the closest available resolution. Applies on the next video load.")
         for label, value in (("Auto", 0), ("144p", 144), ("240p", 240), ("360p", 360),
@@ -297,9 +313,10 @@ class SetupDialog(QDialog):
             widget.setCurrentIndex(max(index, 0))
         number = settings.get("startup_channel_number", 1)
         self.startup_channel_number.setValue(number if type(number) is int and 0 <= number <= 2147483647 else 1)
-        self.borderless_windowed.setChecked(settings.get("borderless_windowed", False) is True)
+        self.borderless_windowed.setChecked(settings.get("borderless_windowed", True) is True)
         self.always_on_top.setChecked(settings.get("always_on_top", False) is True)
-        self.import_shuffle.setChecked(settings.get("import_shuffle", False) is True)
+        self.import_shuffle.setChecked(settings.get("import_shuffle", True) is True)
+        self.playback_diagnostics.setChecked(settings.get("playback_diagnostics", False) is True)
 
         self.startup_channel.currentIndexChanged.connect(
             lambda: self.startup_channel_number.setEnabled(self.startup_channel.currentData() == "channel"))
@@ -319,6 +336,8 @@ class SetupDialog(QDialog):
             row.addStretch()
             options.addRow(label, row)
         options.addRow("Aspect ratio", self.aspect_ratio)
+        options.addRow("Rendering resolution", self.render_resolution)
+        options.addRow("", self.playback_diagnostics)
         options.addRow("YouTube preferred quality", self.youtube_max_height)
         options.addRow("Channel banner (Spacebar)", self.banner_mode)
 
@@ -830,6 +849,8 @@ class SetupDialog(QDialog):
                       auto_remove_after=self.auto_remove_after.value(),
                       offline_check_interval_days=self.offline_check_interval_days.value(),
                       aspect_ratio=self.aspect_ratio.currentData(),
+                      render_resolution=self.render_resolution.currentData(),
+                      playback_diagnostics=self.playback_diagnostics.isChecked(),
                       youtube_max_height=self.youtube_max_height.currentData(),
                       banner_mode=self.banner_mode.currentData())
 

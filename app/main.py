@@ -200,6 +200,7 @@ class Window(QMainWindow):
         self.resize(960, 540)
         self.video = video_factory(self)
         self.video.set_volume(self.settings.volume)
+        self.video.set_render_resolution(self.settings.render_resolution)
         self.video.shutdown_finished.connect(self.on_shutdown_finished)
 
 
@@ -216,6 +217,15 @@ class Window(QMainWindow):
         self.setCentralWidget(self.video_area)
         self.hud = Hud(self.video_area.surface)
         self.hud.set_pinned(self.settings.banner_mode == 'always')
+        self.diagnostics_label = QLabel(self.video_area.surface)
+        self.diagnostics_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.diagnostics_label.setStyleSheet('background: rgba(0, 0, 0, 190); color: white; padding: 6px;')
+        self.diagnostics_label.move(12, 12)
+        self.diagnostics_label.hide()
+        self.diagnostics_timer = QTimer(self)
+        self.diagnostics_timer.setInterval(1000)
+        self.diagnostics_timer.timeout.connect(self.update_diagnostics)
+        self.toggle_diagnostics(self.settings.playback_diagnostics)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.settings.always_on_top)
         self.apply_window_style(False)
         self.hud.channel_down.connect(lambda: self.navigate(-1))
@@ -240,6 +250,7 @@ class Window(QMainWindow):
         self.menu.addAction(volume_action)
         self.volume_slider.valueChanged.connect(self.set_volume)
         self.menu.addAction('Settings\tF12', self.open_setup)
+
         self.mode_action = self.menu.addAction('', self.toggle_fullscreen)
         self.menu.addAction('Exit\tEsc', self.close)
         self.menu.aboutToHide.connect(lambda: self.hud.set_menu_open(False))
@@ -1089,6 +1100,36 @@ class Window(QMainWindow):
         if not self.closing and value != self.settings.volume:
             self.persist(replace(self.settings, volume=value))
 
+    def toggle_diagnostics(self, enabled):
+        self.video.set_render_metrics_enabled(enabled)
+        if enabled:
+            self.update_diagnostics()
+            self.diagnostics_label.show()
+            self.diagnostics_label.raise_()
+            self.diagnostics_timer.start()
+        else:
+            self.diagnostics_timer.stop()
+            self.diagnostics_label.hide()
+
+    def update_diagnostics(self):
+        metrics = self.video.sample_render_metrics()
+        source = metrics.get('source_fps')
+        percent = metrics.get('efficiency_percent')
+        source_text = f'{source:.1f}' if source is not None else '—'
+        percent_text = f'{percent:.0f}%' if percent is not None else '—'
+        render_size = metrics.get('render_size')
+        render_text = f'{render_size[0]} × {render_size[1]}' if render_size else '—'
+        target = metrics.get('target_fps')
+        target_text = f'{target:.1f} fps' if target is not None else '—'
+        auto_target = (f'  |  Auto target: {target_text}'
+                       if self.settings.render_resolution in ('auto', 'auto_session') else '')
+        self.diagnostics_label.setText(
+            f"GUI: {metrics['window_gui_acquired_fps']:.1f} fps / {source_text} source fps  ({percent_text})\n"
+            f"Rendering: {render_text}{auto_target}"
+        )
+        self.diagnostics_label.adjustSize()
+        self.diagnostics_label.raise_()
+
     def open_menu(self):
         if self.closing:
             return
@@ -1347,6 +1388,8 @@ class Window(QMainWindow):
         self.update_window_mask(fullscreen)
 
     def apply_live_options(self):
+        self.video.set_render_resolution(self.settings.render_resolution)
+        self.toggle_diagnostics(self.settings.playback_diagnostics)
         self.hud.set_pinned(self.settings.banner_mode == 'always')
         self.apply_window_style(self.isFullScreen())
 
@@ -1492,11 +1535,16 @@ class Window(QMainWindow):
             return
         if self.video_resetting:
             old = self.video
+            session_cap = old.get_session_render_cap() if self.settings.render_resolution == 'auto_session' else None
             self.stack.removeWidget(old)
             old.hide()
             old.deleteLater()
             self.video = self.video_factory(self)
             self.video.set_volume(self.volume_slider.value())
+            self.video.set_render_resolution(self.settings.render_resolution)
+            if self.settings.render_resolution == 'auto_session':
+                self.video.restore_session_render_cap(session_cap)
+            self.video.set_render_metrics_enabled(self.settings.playback_diagnostics)
             self.track_mouse(self.video)
             self.video.shutdown_finished.connect(self.on_shutdown_finished)
             self.stack.insertWidget(0, self.video)

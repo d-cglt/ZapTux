@@ -131,6 +131,65 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.assertIs(self.widget.current, winner)
         self.assertEqual(self.widget.status[0], 'loaded')
 
+    def test_metrics_ignore_race_candidate_until_current(self):
+        self.widget.set_render_metrics_enabled(True)
+        candidates = self.start()
+        winner = candidates['direct']
+        self.ready(winner)
+        self.assertEqual(self.widget.render_metrics()['gui_acquired_frames'], 0)
+        self.assertFalse(any(kind == 'render_stats' for p in candidates.values() for kind, _ in p.commands))
+        self.complete_handoff(winner)
+        self.assertEqual(self.widget.render_metrics()['gui_acquired_frames'], 0)
+        winner.emit('frame')
+        self.tick()
+        self.assertEqual(self.widget.render_metrics()['gui_acquired_frames'], 1)
+
+    def test_session_cap_survives_live_race_retry_and_handoff(self):
+        self.widget.set_render_resolution('auto_session')
+        self.widget.restore_session_render_cap(720)
+        candidates = self.start()
+        for player in candidates.values():
+            player.emit('error', detail='failed')
+        self.tick()
+        self.assertEqual(self.widget.get_session_render_cap(), 720)
+        for player in candidates.values():
+            player.reaped = True
+        self.now += 3.1
+        self.tick(3)
+        winner = FakePlayer.instances[-2]
+        self.ready(winner)
+        self.complete_handoff(winner)
+        self.assertEqual(self.widget.get_session_render_cap(), 720)
+        self.tick()
+        request = self.widget._source_expected
+        winner.emit('render_stats', request=request, source_fps=25)
+        self.tick()
+        self.assertEqual(self.widget.sample_render_metrics()['source_fps'], 25)
+        self.widget.stop()
+        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
+        self.assertEqual(self.widget.get_session_render_cap(), 720)
+
+    def test_render_stats_follow_winner_and_reject_stale_candidate_reply(self):
+        candidates = self.start()
+        winner, loser = candidates['direct'], candidates['streamlink']
+        self.ready(winner)
+        self.assertFalse(any(kind == 'render_stats' for p in candidates.values() for kind, _ in p.commands))
+        self.complete_handoff(winner)
+        self.tick()
+        request = self.widget._source_expected
+        self.assertIsNotNone(request)
+        loser.emit('render_stats', request=request, source_fps=99)
+        winner.emit('render_stats', request=request, source_fps=25)
+        self.tick()
+        self.assertEqual(self.widget.sample_render_metrics()['source_fps'], 25)
+        self.widget.current = None
+        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
+        self.widget.current = winner
+        self.tick()
+        winner.emit('render_stats', request=request, source_fps=99)
+        self.tick()
+        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
+
     def test_each_transport_can_win_only_after_loaded_and_frame(self):
         for name in ('direct', 'streamlink'):
             with self.subTest(winner=name):

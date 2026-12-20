@@ -944,7 +944,8 @@ class AppTests(app_test_support.AppTestCase):
 
     def test_hud_loading_live_and_offline(self):
         self.store.save(Settings(False, 1, (Channel(1, '<News>', 'file', '/x'),
-                                               Channel(2, 'Other', 'file', '/y'))))
+                                               Channel(2, 'Other', 'file', '/y')),
+                                 borderless_windowed=False))
         window = self.window()
         window.show()
         hud = window.hud

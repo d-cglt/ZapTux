@@ -171,7 +171,6 @@ class DiscoveryWorker(QThread):
     def run(self):
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='discovery-disk')
         try:
-            with asyncio.Runner() as runner:
-                runner.run(self._discover(executor))
+            asyncio.run(self._discover(executor))
         finally:
             executor.shutdown(wait=False, cancel_futures=True)

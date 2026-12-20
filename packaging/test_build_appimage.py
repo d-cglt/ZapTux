@@ -231,7 +231,8 @@ class PySideCopyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'PySide6'
             destination = Path(tmp) / 'copy'
-            removed = ['Qt/plugins/designer/libqwebengineview.so',
+            removed = ['Qt/plugins/printsupport/libcupsprintersupport.so',
+                                   'Qt/plugins/designer/libqwebengineview.so',
                        'Qt/plugins/egldeviceintegrations/libqeglfs-kms-integration.so',
                        'Qt/plugins/qmltooling/libqmldbg.so', 'Qt/plugins/sqldrivers/libqsqlmysql.so',
                        'Qt/qml/QtQuick/Pdf/libpdfquickplugin.so',

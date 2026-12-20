@@ -425,6 +425,33 @@ class YouTubeSessionWorkerTests(unittest.TestCase):
         self.assertEqual(calls, [channel.source])
         self.assertFalse(events)
 
+    def test_worker_runs_without_asyncio_runner(self):
+        caller = threading.get_ident()
+        observed, starts, failures = [], [], []
+        original = self.service.youtube_random_start
+
+        async def start(source, rng):
+            observed.append((threading.get_ident(), asyncio.get_running_loop(), source))
+            return await original(source, rng)
+
+        self.service.youtube_random_start = start
+        worker = YouTubeSessionWorker(9, self.channel)
+        worker.session_started.connect(lambda *args: starts.append(args), Qt.ConnectionType.DirectConnection)
+        worker.failed.connect(lambda *args: failures.append(args), Qt.ConnectionType.DirectConnection)
+        with patch.dict(asyncio.__dict__), patch('app.youtube_session_worker.Discovery', return_value=self.service):
+            asyncio.__dict__.pop('Runner', None)
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0][0], 9)
+        self.assertFalse(failures)
+        self.assertEqual(len(observed), 1)
+        self.assertNotEqual(observed[0][0], caller)
+        self.assertTrue(observed[0][1].is_closed())
+        self.assertEqual(observed[0][2], self.channel.source)
+        self.assertIsNone(worker._loop)
+        self.assertIsNone(worker._task)
+
     def test_real_qthread_signals(self):
         from PySide6.QtCore import QCoreApplication
         app = QCoreApplication.instance() or QCoreApplication([])

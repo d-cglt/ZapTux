@@ -15,6 +15,39 @@ import worker
 from frame_config import DEFAULT_FRAME_SIZE, FRAME_HEADER, FRAME_STORAGE, frame_dimensions
 
 
+class RenderStatsTests(unittest.TestCase):
+    def test_container_rate_preferred(self):
+        core = Mock()
+        core.property_string.return_value = '29.97'
+        self.assertEqual(worker.source_fps(core), 29.97)
+        core.property_string.assert_called_once_with(b'container-fps')
+
+    def test_fallback_and_invalid_rates(self):
+        for invalid in (None, 'unavailable', '', '0', '-1', 'nan', 'inf', '-inf', '1e999'):
+            with self.subTest(invalid=invalid):
+                core = Mock()
+                core.property_string.side_effect = [invalid, '23.976']
+                self.assertEqual(worker.source_fps(core), 23.976)
+                self.assertEqual([call.args[0] for call in core.property_string.call_args_list],
+                                 [b'container-fps', b'estimated-vf-fps'])
+                core.property_string.side_effect = [invalid, invalid]
+                self.assertIsNone(worker.source_fps(core))
+
+    def test_rate_bounds_are_inclusive(self):
+        for rate in ('0.1', '240'):
+            core = Mock()
+            core.property_string.return_value = rate
+            self.assertEqual(worker.source_fps(core), float(rate))
+            core.property_string.assert_called_once_with(b'container-fps')
+
+    def test_reply_and_backpressure(self):
+        core = Mock()
+        core.property_string.side_effect = [None, None]
+        send = Mock(side_effect=BlockingIOError())
+        worker.send_render_stats(send, core, 42)
+        send.assert_called_once_with('render_stats', request=42, source_fps=None)
+
+
 class ExtractorLogTests(unittest.TestCase):
     def test_allowlist_and_bounded_input(self):
         samples = {
@@ -89,6 +122,7 @@ class RenderContentionTests(unittest.TestCase):
                 self.callback: Callable[[object], None] | None = None
                 self.loaded = threading.Event()
                 self.renders = []
+                self.events = []
 
             def check(self, code):
                 assert code == 0
@@ -118,7 +152,10 @@ class RenderContentionTests(unittest.TestCase):
                 self.loaded.set()
 
             def poll_event(self):
-                return None
+                return self.events.pop(0) if self.events else None
+
+            def property_string(self, name):
+                return {b'container-fps': None, b'estimated-vf-fps': '25.0'}[name]
 
         def wait_for(predicate):
             end = time.monotonic() + 3
@@ -131,7 +168,6 @@ class RenderContentionTests(unittest.TestCase):
         core = FakeCore()
         writes = []
         real_mmap = worker.mmap.mmap
-
         class RecordingMap:
             def __init__(self, fd, size):
                 self.mapping = real_mmap(fd, size)
@@ -152,6 +188,11 @@ class RenderContentionTests(unittest.TestCase):
                 thread.start()
                 try:
                     self.assertTrue(core.loaded.wait(3))
+                    parent.settimeout(3)
+                    parent.send(json.dumps({'kind': 'render_stats', 'request': 123}).encode())
+                    response = json.loads(parent.recv(4096))
+                    self.assertEqual(response, {'kind': 'render_stats', 'request': 123,
+                                                'source_fps': 25.0})
                     callback = core.callback
                     assert callback is not None
                     callback(None)
@@ -197,9 +238,12 @@ class CoreAudioTests(unittest.TestCase):
             'mpv_error_string': Mock(return_value=b'invalid audio output'),
             'mpv_terminate_destroy': destroy,
         }
+        def bind(lib, name, *args):
+            return functions.get(name, Mock())
+
         with patch.object(ctypes.util, 'find_library', return_value='fake-libmpv'), \
              patch.object(worker.C, 'CDLL'), \
-             patch.object(worker, '_bind', side_effect=lambda lib, name, *args: functions.get(name, Mock())):
+             patch.object(worker, '_bind', side_effect=bind):
             try:
                 core = worker.Core(audio, start_offset, loop, youtube_max_height=youtube_max_height)
             except worker.MpvError:

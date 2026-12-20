@@ -77,7 +77,7 @@ def copy_pyside(source, destination):
         elif relative == Path('Qt/libexec'):
             ignored.update(tools.intersection(names))
         elif relative == Path('Qt/plugins'):
-            ignored.update({'designer', 'egldeviceintegrations', 'qmltooling', 'sqldrivers'}.intersection(names))
+            ignored.update({'designer', 'egldeviceintegrations', 'printsupport', 'qmltooling', 'sqldrivers'}.intersection(names))
         elif relative == Path('Qt/plugins/platforminputcontexts'):
             # Optional Qt virtual keyboard needs Addons; compose and IBus remain.
             ignored.update({'libqtvirtualkeyboardplugin.so'}.intersection(names))

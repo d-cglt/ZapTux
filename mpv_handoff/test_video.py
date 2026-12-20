@@ -17,8 +17,442 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from frame_config import FRAME_STORAGE
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 from video import Player, VideoWidget
+
+
+class AdaptiveRenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.now = 100.0
+        clock = patch('video.time.monotonic', lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.widget = VideoWidget(dynamic_resize=True)
+        self.widget.timer.stop()
+        self.widget.resize(3840, 2160)
+        self.widget.show()
+        self.widget._update_dynamic_size()
+        self.now += .2
+        self.widget._update_dynamic_size()
+        self.player = MagicMock()
+        self.player.loaded = True
+        self.player.retiring = False
+        self.player.dynamic = True
+        self.player.frame_pending = False
+        self.player.exited.return_value = False
+        self.player.width, self.player.height = self.widget.frame_size
+        self.player.resize_wanted = self.player.resize_sent = self.widget.frame_size
+        self.apply_resize = True
+        def request_resize(dimensions):
+            self.player.resize_wanted = dimensions
+        def flush_resize():
+            self.player.resize_sent = self.player.resize_wanted
+        def frame():
+            if self.apply_resize:
+                self.player.width, self.player.height = self.player.resize_sent
+            return QImage(2, 2, QImage.Format.Format_RGB32)
+        self.player.request_resize.side_effect = request_resize
+        self.player.flush_resize.side_effect = flush_resize
+        self.player.frame.side_effect = frame
+        self.events = []
+        self.player.events.side_effect = lambda: iter(self.events.pop(0) if self.events else [])
+        self.commands = []
+        self.player.send.side_effect = lambda kind, **kw: self.commands.append((kind, kw))
+        self.widget.current = self.player
+        self.widget.status = ('loaded', None)
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        self.widget.current = None
+        self.widget.shutdown()
+        self.widget._tick()
+        self.widget.deleteLater()
+
+    def tick(self, dt=0, events=()):
+        self.now += dt
+        self.events.append(list(events))
+        self.widget._tick()
+
+    def reply(self, fps):
+        request = self.widget._source_expected
+        self.assertIsNotNone(request)
+        self.tick(events=[{'kind': 'render_stats', 'request': request, 'source_fps': fps},
+                          {'kind': 'frame'}])
+
+    def exercise(self, copies_per_second, duration=2.1, fps=20):
+        # Tick 20 times per second, optionally omitting a copy each second.
+        for i in range(round(duration * 20)):
+            events = []
+            if i % 20 < copies_per_second:
+                events.append({'kind': 'frame'})
+            if self.widget._source_expected is not None:
+                events.append({'kind': 'render_stats', 'request': self.widget._source_expected,
+                               'source_fps': fps})
+            self.tick(.05, events)
+
+    def test_low_fps_remains_measurable(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.widget.sample_render_metrics()
+        self.exercise(2, 1)
+        sample = self.widget.sample_render_metrics()
+        self.assertAlmostEqual(sample['window_gui_acquired_fps'], 2.0)
+        self.assertAlmostEqual(sample['efficiency_percent'], 10.0)
+
+    def test_auto_threshold_steps_and_resize_reset(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.95)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(10, .1)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.tick(.2)
+        self.tick(.2)
+        self.assertEqual(self.widget.frame_size, (2560, 1440))
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.exercise(10, 2.2)
+        self.assertEqual(self.widget._auto_cap, 1080)
+        self.exercise(20, 2.2)
+        self.assertLessEqual(self.widget._auto_cap, 1080)
+
+    def test_successful_window_starts_a_new_nonoverlapping_window(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(20, 2.1)
+        self.assertIsNone(self.widget._auto_cap)
+        previous_start = self.widget._auto_started
+        self.assertIsNotNone(previous_start)
+        self.exercise(10, 1.8)
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertEqual(self.widget._auto_started, previous_start)
+        self.exercise(10, .3)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_auto_reduces_below_95_percent_not_at_95(self):
+        self.tick()
+        self.reply(20)
+        self.tick(events=[{'kind': 'frame'}])
+        self.now += 2
+        self.widget._source_at = self.now
+        self.widget._last_copy_at = self.now
+        self.widget._copy_times.clear()
+        self.widget._copy_times.extend([self.now] * 38)
+        self.widget._update_auto(self.now)
+        self.assertIsNone(self.widget._auto_cap)
+        self.now += 2
+        self.widget._source_at = self.now
+        self.widget._last_copy_at = self.now
+        self.widget._copy_times.extend([self.now] * 37)
+        self.widget._update_auto(self.now)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_auto_target_rates_and_two_second_threshold(self):
+        for mode in ('auto', 'auto_session'):
+            for source, copies, reduces in ((24, 46, False), (24, 45, True),
+                                            (30, 57, False), (30, 56, True),
+                                            (60, 80, False), (60, 57, False),
+                                            (60, 56, True)):
+                with self.subTest(mode=mode, source=source, copies=copies):
+                    self.widget.set_render_resolution('720p')
+                    self.widget.set_render_resolution(mode)
+                    self.tick()
+                    self.reply(source)
+                    self.assertEqual(self.widget.sample_render_metrics()['target_fps'], min(source, 30))
+                    self.now = float(int(self.now) + 1)
+                    self.widget._auto_started = self.widget._source_at = self.widget._last_copy_at = self.now
+                    self.now += 1.99
+                    self.widget._source_at = self.widget._last_copy_at = self.now
+                    self.widget._copy_times.clear()
+                    self.widget._copy_times.extend([self.now] * copies)
+                    self.widget._update_auto(self.now)
+                    self.assertIsNone(self.widget._auto_cap)
+                    self.now = self.widget._auto_started + 2.0
+                    self.widget._source_at = self.widget._last_copy_at = self.now
+                    self.widget._update_auto(self.now)
+                    self.assertEqual(self.widget._auto_cap, 1440 if reduces else None)
+
+    def test_target_metrics_freshness_manual_and_source_ratio(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(60)
+        self.now += 1
+        self.widget._render_metrics['gui_acquired_frames'] = 40
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['target_fps'], 30)
+        self.assertEqual(sample['source_fps'], 60)
+        self.assertAlmostEqual(sample['efficiency_percent'], 100 * 40 / 60)
+        self.now += 1
+        self.assertEqual(self.widget.sample_render_metrics()['target_fps'], 30)
+        self.now += .01
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertIsNone(sample['target_fps'])
+        self.widget.set_render_resolution('720p')
+        self.tick()
+        self.reply(60)
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['source_fps'], 60)
+        self.assertIsNone(sample['target_fps'])
+        self.exercise(10, 3, fps=60)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_render_metrics_report_current_image_not_requested_size(self):
+        self.player.image = None
+        self.assertIsNone(self.widget.render_metrics()['render_size'])
+        self.player.image = QImage(853, 480, QImage.Format.Format_RGB32)
+        self.assertEqual(self.widget.render_metrics()['render_size'], (853, 480))
+        self.widget.frame_size = (2560, 1440)
+        self.assertEqual(self.widget.render_metrics()['render_size'], (853, 480))
+        self.player.image = QImage(1280, 720, QImage.Format.Format_RGB32)
+        self.assertEqual(self.widget.render_metrics()['render_size'], (1280, 720))
+
+    def test_auto_does_not_reduce_at_or_above_source_rate(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(20, 4.0)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_inactive_unknown_manual_and_small_window(self):
+        self.tick()
+        self.reply(None)
+        self.exercise(10, 3, fps=0)
+        self.assertIsNone(self.widget._auto_cap)
+        self.tick(events=[{'kind': 'render_stats', 'request': self.widget._source_expected,
+                           'source_fps': 20}])
+        self.tick(3)
+        self.assertIsNone(self.widget._auto_cap)
+        self.widget.set_render_resolution('720p')
+        self.assertIsNone(self.widget._source_fps)
+        before = len(self.commands)
+        self.tick(1)
+        self.assertEqual(len(self.commands), before)
+        self.widget.set_render_resolution('auto')
+        self.widget.resize(300, 200)
+        self.tick(.2)
+        self.tick(.2)
+        self.exercise(10, 3)
+        self.assertEqual(self.widget.frame_size, (300, 200))
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_waits_for_worker_resize_and_new_sustained_observation(self):
+        self.tick()
+        self.reply(20)
+        self.apply_resize = False
+        self.exercise(10, 2.2)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.exercise(10, 5)
+        self.assertEqual(self.widget.frame_size, (2560, 1440))
+        self.assertNotEqual((self.player.width, self.player.height), self.widget.frame_size)
+        self.assertIsNone(self.widget._auto_started)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.apply_resize = True
+        self.exercise(10, 1.9)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.exercise(10, .3)
+        self.assertEqual(self.widget._auto_cap, 1080)
+
+    def test_unstable_playback_and_source_rates_reset_observation(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.5)
+        self.widget.hide()
+        self.exercise(10, 3)
+        self.assertIsNone(self.widget._auto_cap)
+        self.widget.show()
+        self.exercise(10, 1.5)
+        self.widget.phase = 'loading'
+        self.widget.deadline = self.now + 100
+        self.exercise(10, 3)
+        self.assertIsNone(self.widget._auto_cap)
+        self.widget.phase = None
+        self.widget.status = ('error', None)
+        self.exercise(10, 3)
+        self.assertIsNone(self.widget._auto_cap)
+        self.widget.status = ('loaded', None)
+        for fps in (20, 30, 20, 30, 20, 30):
+            self.exercise(10, 1, fps=fps)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(10, 2.5, fps=30)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_invalid_fps_backpressure_and_bounded_rolling_window(self):
+        self.player.send.side_effect = [BlockingIOError(), None]
+        self.tick()
+        self.assertIsNone(self.widget._source_expected)
+        self.tick(.5)
+        self.assertEqual(self.player.send.call_count, 1)
+        self.tick(.5)
+        self.assertIsNotNone(self.widget._source_expected)
+        self.player.send.side_effect = lambda kind, **kw: self.commands.append((kind, kw))
+        for value in (None, 0, -1, 0.00001, 241, float('nan'), float('inf'), True, 10**400):
+            self.tick(events=[{'kind': 'render_stats', 'request': self.widget._source_expected,
+                               'source_fps': value}, {'kind': 'frame'}])
+            sample = self.widget.sample_render_metrics()
+            self.assertIsNone(sample['source_fps'])
+            self.assertIsNone(sample['target_fps'])
+            self.tick(1)
+        self.reply(20)
+        self.exercise(20, 30)
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertLessEqual(len(self.widget._copy_times), 41)
+
+    def test_transient_low_rate_does_not_trigger_step(self):
+        self.tick()
+        self.reply(20)
+        self.tick(.05)
+        self.exercise(20, 1.9)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(20, 2.2)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_stalled_gui_and_late_source_reply_restart_measurement(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.5)
+        self.assertIsNotNone(self.widget._auto_started)
+        self.widget._source_next = self.now
+        self.tick(events=[{'kind': 'frame'}])
+        request = self.widget._source_expected
+        self.assertIsNotNone(request)
+        self.tick(3, [{'kind': 'render_stats', 'request': request, 'source_fps': 20},
+                      {'kind': 'frame'}])
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertIsNotNone(self.widget._auto_started)
+        self.exercise(10, 1.8)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_switching_manual_to_auto_restarts_at_full_size(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 2.2)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.widget.set_render_resolution('720p')
+        self.exercise(10, 1)
+        self.assertEqual(self.widget.frame_size, (1280, 720))
+        self.widget.set_render_resolution('auto')
+        self.assertIsNone(self.widget._source_fps)
+        self.exercise(20, 1)
+        self.assertEqual(self.widget.frame_size, (3840, 2160))
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_session_cap_survives_player_changes_but_measurements_restart(self):
+        self.widget.set_render_resolution('auto_session')
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 2.2)
+        self.assertEqual(self.widget.get_session_render_cap(), 1440)
+        self.tick(.2)
+        self.tick(.2)
+        self.exercise(10, 1)
+        old_request = self.widget._source_expected
+        self.assertIsNotNone(self.widget._auto_started)
+        for current in (None, MagicMock(), self.player):
+            self.widget.current = current
+            self.widget.render_metrics()
+            self.assertEqual(self.widget.get_session_render_cap(), 1440)
+            self.assertIsNone(self.widget._source_fps)
+            self.assertIsNone(self.widget._source_expected)
+            self.assertIsNone(self.widget._auto_started)
+            self.assertFalse(self.widget._copy_times)
+        self.tick(events=[{'kind': 'render_stats', 'request': old_request, 'source_fps': 99}])
+        self.assertIsNone(self.widget._source_fps)
+        self.exercise(10, 1)
+        self.assertEqual(self.widget.get_session_render_cap(), 1440)
+        self.exercise(10, 1.3)
+        self.assertEqual(self.widget.get_session_render_cap(), 1080)
+
+    def test_auto_still_resets_cap_on_player_change(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 2.2)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.widget.current = None
+        self.widget.render_metrics()
+        self.assertIsNone(self.widget._auto_cap)
+        self.widget.current = self.player
+
+    def test_session_cap_export_restore_validation_and_mode_resets(self):
+        for method, args in ((self.widget.get_session_render_cap, ()),
+                             (self.widget.restore_session_render_cap, (720,))):
+            with self.assertRaises(RuntimeError):
+                method(*args)
+        self.widget.set_render_resolution('auto_session')
+        self.assertIsNone(self.widget.get_session_render_cap())
+        for invalid in (True, 720.0, 0, 721, '720', [], float('nan')):
+            with self.subTest(cap=invalid), self.assertRaises(ValueError):
+                self.widget.restore_session_render_cap(invalid)
+        for cap in (None, 2160, 1440, 1080, 720, 480, 360):
+            self.widget.restore_session_render_cap(cap)
+            self.assertEqual(self.widget.get_session_render_cap(), cap)
+        self.widget.set_render_resolution('auto_session')
+        self.assertEqual(self.widget.get_session_render_cap(), 360)
+        for mode in ('720p', 'auto'):
+            self.widget.set_render_resolution(mode)
+            self.widget.set_render_resolution('auto_session')
+            self.assertIsNone(self.widget.get_session_render_cap())
+            self.widget.restore_session_render_cap(720)
+        replacement = VideoWidget(dynamic_resize=True)
+        replacement.timer.stop()
+        try:
+            replacement.set_render_resolution('auto_session')
+            self.assertIsNone(replacement.get_session_render_cap())
+            replacement.restore_session_render_cap(self.widget.get_session_render_cap())
+            self.assertEqual(replacement.get_session_render_cap(), 720)
+            replacement.restore_session_render_cap(None)
+            self.assertIsNone(replacement.get_session_render_cap())
+        finally:
+            replacement.shutdown()
+            replacement._tick()
+            replacement.deleteLater()
+
+    def test_session_restore_restarts_measurement_and_resizes(self):
+        self.widget.set_render_resolution('auto_session')
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1)
+        stale = self.widget._source_expected
+        self.widget.restore_session_render_cap(1080)
+        self.assertIsNone(self.widget._source_fps)
+        self.assertIsNone(self.widget._auto_started)
+        self.tick(events=[{'kind': 'render_stats', 'request': stale, 'source_fps': 99}])
+        self.assertIsNone(self.widget._source_fps)
+        self.exercise(20, 1)
+        self.assertEqual(self.widget.frame_size, (1920, 1080))
+        self.assertEqual(self.widget.get_session_render_cap(), 1080)
+        self.widget.restore_session_render_cap(None)
+        self.exercise(20, 1)
+        self.assertEqual(self.widget.frame_size, (3840, 2160))
+
+    def test_stats_polling_stale_replies_and_ratio(self):
+        self.tick()
+        self.assertEqual([kind for kind, _ in self.commands], ['render_stats'])
+        first = self.widget._source_expected
+        self.tick(.5)
+        self.assertEqual(len(self.commands), 1)
+        self.tick(.5)
+        second = self.widget._source_expected
+        self.tick(events=[{'kind': 'render_stats', 'request': first, 'source_fps': 1},
+                          {'kind': 'render_stats', 'request': second, 'source_fps': 10}])
+        self.assertEqual(self.widget.sample_render_metrics()['source_fps'], 10)
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(10)
+        self.exercise(20, 1, fps=10)
+        sample = self.widget.sample_render_metrics()
+        self.assertGreater(sample['window_gui_acquired_fps'], 10)
+        self.assertEqual(sample['efficiency_percent'], 100)
+        self.widget.set_render_resolution('720p')
+        self.widget.set_render_metrics_enabled(False)
+        count = len(self.commands)
+        self.tick(2)
+        self.assertEqual(len(self.commands), count)
+        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
 
 
 class RealMpvTests(unittest.TestCase):
@@ -146,6 +580,27 @@ class RealMpvTests(unittest.TestCase):
             widget.resize(500, 300)
             self.wait(lambda: widget.frame_size == (500, 300))
             self.assertEqual((fixed.width, fixed.height), (160, 90))
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
+    def test_real_render_cap_change_resizes_same_worker(self):
+        widget = VideoWidget(audio='null', frame_size=(320, 180), dynamic_resize=True)
+        widget.resize(800, 450)
+        widget.show()
+        widget.set_render_metrics_enabled(True)
+        try:
+            with patch.object(widget, 'devicePixelRatioF', return_value=2.0):
+                widget.set_render_resolution('720p')
+                widget.load_file(self.video)
+                self.wait(lambda: widget.status[0] == 'loaded')
+                player = widget.current
+                assert player is not None
+                self.wait(lambda: (player.width, player.height) == (1280, 720))
+                widget.set_render_resolution('auto')
+                self.wait(lambda: (player.width, player.height) == (1600, 900))
+                self.assertIs(widget.current, player)
+                self.assertGreater(widget.render_metrics()['gui_acquired_frames'], 0)
         finally:
             widget.shutdown()
             self.wait(lambda: widget._shutdown_emitted, 5)
@@ -289,6 +744,34 @@ class RealMpvTests(unittest.TestCase):
             widget.shutdown()
             self.wait(lambda: widget._shutdown_emitted, 5)
 
+    def test_render_resolution_caps_physical_size_and_changes_at_runtime(self):
+        widget = VideoWidget(dynamic_resize=True)
+        widget.resize(1920, 1080)
+        widget.show()
+        try:
+            with patch.object(widget, 'devicePixelRatioF', return_value=2.0):
+                for cap, expected in [('720p', (1280, 720)), ('1080p', (1920, 1080)),
+                                      ('1440p', (2560, 1440)), ('2160p', (3840, 2160)),
+                                      ('auto', (3840, 2160))]:
+                    widget.set_render_resolution(cap)
+                    widget._update_dynamic_size()
+                    widget._size_changed_at -= 1
+                    widget._update_dynamic_size()
+                    self.assertEqual(widget.frame_size, expected)
+                widget.resize(600, 900)
+                widget.set_render_resolution('720p')
+                widget._update_dynamic_size()
+                widget._size_changed_at -= 1
+                widget._update_dynamic_size()
+                self.assertEqual(widget.frame_size, (480, 720))
+                for invalid in ('4k', None, 720, []):
+                    with self.assertRaises(ValueError):
+                        widget.set_render_resolution(invalid)
+                self.assertEqual(widget.render_resolution, '720p')
+        finally:
+            widget.shutdown()
+            self.wait(lambda: widget._shutdown_emitted, 5)
+
     def test_dynamic_size_updates_waiting_race_and_active_players(self):
         widget = VideoWidget(audio='null', dynamic_resize=True)
         widget.resize(300, 200)
@@ -345,6 +828,79 @@ class RealMpvTests(unittest.TestCase):
             player.frame.assert_called_once()
         finally:
             self.widget.current = None
+
+    def test_render_metrics_count_coalescing_and_successful_reads(self):
+        player = MagicMock()
+        player.loaded = True
+        player.retiring = False
+        player.dynamic = False
+        player.frame_pending = False
+        player.exited.return_value = False
+        player.events.side_effect = [iter([{'kind': 'frame'}] * 3),
+                                    iter([{'kind': 'frame'}] * 2), iter([])]
+        player.frame.side_effect = [None, QImage(2, 2, QImage.Format.Format_RGB32), None]
+        self.widget.current = player
+        try:
+            self.widget.set_render_metrics_enabled(True)
+            self.widget._tick()
+            self.widget._tick()
+            metrics = self.widget.render_metrics()
+            sample = self.widget.sample_render_metrics()
+            self.assertEqual(sample['window_gui_acquired_frames'], 1)
+            self.assertGreater(sample['window_gui_acquired_fps'], 0)
+            self.assertEqual(self.widget.sample_render_metrics()['window_gui_acquired_frames'], 0)
+            self.assertEqual(metrics['frame_notifications'], 5)
+            self.assertEqual(metrics['coalesced_notifications'], 4)
+            self.assertEqual(metrics['gui_acquired_frames'], 1)
+
+            self.assertGreater(metrics['gui_acquired_fps'], 0)
+            self.widget.set_render_metrics_enabled(False)
+            frozen = self.widget.render_metrics()
+            self.widget._tick()
+            self.assertEqual(self.widget.render_metrics(), frozen)
+            self.widget.set_render_metrics_enabled(True)
+            self.assertEqual(self.widget.render_metrics()['gui_acquired_frames'], 0)
+            with self.assertRaises(TypeError):
+                self.widget.set_render_metrics_enabled(1)
+        finally:
+            self.widget.current = None
+
+    def test_metrics_ignore_pending_and_reset_on_current_change(self):
+        def player():
+            result = MagicMock()
+            result.loaded = True
+            result.retiring = False
+            result.dynamic = False
+            result.frame_pending = False
+            result.exited.return_value = False
+            result.frame.return_value = None
+            result.events.return_value = [{'kind': 'frame'}, {'kind': 'frame'}]
+            return result
+
+        current, pending = player(), player()
+        self.widget.current, self.widget.pending = current, pending
+        try:
+            self.widget.set_render_metrics_enabled(True)
+            self.widget._tick()
+            first = self.widget.sample_render_metrics()
+            self.assertEqual(first['frame_notifications'], 2)
+            self.assertEqual(first['coalesced_notifications'], 1)
+            self.assertEqual(first['window_gui_acquired_frames'], 0)
+            pending.send.assert_not_called()
+            self.widget.current, self.widget.pending = pending, None
+            changed = self.widget.render_metrics()
+            self.assertGreater(changed['player_epoch'], first['player_epoch'])
+            self.assertEqual(changed['frame_notifications'], 0)
+
+        finally:
+            self.widget.current = self.widget.pending = None
+
+
+    def test_real_render_stats_protocol_with_auto_and_no_overlay(self):
+        self.ready()
+        self.wait(lambda: self.widget.sample_render_metrics()['source_fps'] is not None)
+        self.assertAlmostEqual(self.widget.sample_render_metrics()['source_fps'], 15.0, delta=0.1)
+
 
     def test_real_start_offset_seeks_into_local_video(self):
         video = str(Path(self.tmp.name) / 'seek.mkv')
@@ -596,6 +1152,9 @@ class RealMpvTests(unittest.TestCase):
             self.widget.phase = None
 
     def test_cancel_defers_restoration_until_latest_volume_is_queued(self):
+        stats_patch = patch.object(self.widget, '_request_render_stats')
+        stats_patch.start()
+        self.addCleanup(stats_patch.stop)
         old = MagicMock()
         old.retiring = False
         old.volume_sent = 100
