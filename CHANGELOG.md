@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.0.3 (beta)
 
-Changes planned for 0.0.3; the published 0.0.2 AppImage is unchanged.
+Published as the public latest regular release, tag `0.0.3` at commit `1d0b622`, with AppImage asset `zaptux-0.0.3-linux-x86_64.appimage`.
 
 - Add rendering modes: **Auto** attempts native X11 and can fall back to software during startup; **Hardware** requires native X11; **Software** and **Software (low)** use adaptive frame-copy rendering, with the latter capped at 720p. Changes apply to the next load.
 - Improve native video window interaction and rounded corners. Hardware decoding is requested but not guaranteed. Changing always-on-top or borderless settings with native video restarts a source launch; AppImages require a manual restart.
@@ -11,7 +11,7 @@ Changes planned for 0.0.3; the published 0.0.2 AppImage is unchanged.
 - For new configurations, default to borderless windows and shuffle for newly imported folders and playlists. Offline channels are periodically checked and can be deactivated after three counted offline days; reactivation is manual.
 - Preserve legacy rendering settings. Back up settings before downgrading: older versions may not understand the new modes.
 
-**Beta testing:** Software and Software (low) have not been fully tested on Ubuntu; feedback on playback, performance and stability is welcome. The candidate showed video on one Fedora desktop and changing native-X11 video pixels in an Ubuntu VM. These checks do not establish compatibility across Linux systems, hardware decoding, online playback or audible handoff. See [ROADMAP.md](ROADMAP.md) for details.
+**Beta testing:** Software and Software (low) have not been fully tested on Ubuntu; feedback on playback, performance and stability is welcome. The user confirmed video on one Fedora desktop with the graphics-fix candidate; the Ubuntu VM check showed changing native-X11 video pixels. These checks do not establish compatibility across Linux systems, hardware decoding, online playback or audible handoff. See [ROADMAP.md](ROADMAP.md) for details.
 
 
 ## 0.0.2 (beta)

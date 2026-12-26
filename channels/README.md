@@ -1,6 +1,6 @@
 # Channel data layer
 
-Data support for F12 setup. The [experimental integrated app](../app/README.md) connects this layer to setup and attempts playback for file and URL channels; it is not a complete MVP. Import `Channel`, `Settings`, `ValidationError`, `ConfigStore`, and `ConfigError` from `channels`. The caller supplies the path; the integrated app uses `settings.json` under Qt's `AppConfigLocation` for ZapTux.
+Data support for F12 setup. The [integrated application](../app/README.md) connects this layer to setup and playback. Import `Channel`, `Settings`, `ValidationError`, `ConfigStore`, and `ConfigError` from `channels`. The caller supplies the path; the integrated app uses `settings.json` under Qt's `AppConfigLocation` for ZapTux.
 
 ```python
 from channels import Channel, Settings, ConfigStore

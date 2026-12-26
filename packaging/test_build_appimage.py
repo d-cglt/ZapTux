@@ -17,6 +17,9 @@ spec.loader.exec_module(builder)
 
 
 class OutputTests(unittest.TestCase):
+    def test_default_output_uses_versioned_linux_name(self):
+        self.assertEqual(builder.DEFAULT_OUTPUT.name, 'zaptux-0.0.3-linux-x86_64.appimage')
+
     def test_existing_output_is_rejected_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'candidate.AppImage'

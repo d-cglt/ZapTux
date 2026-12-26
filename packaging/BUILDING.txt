@@ -1,5 +1,5 @@
-ZapTux 0.0.2 beta: local x86_64 AppImage
-========================================
+ZapTux: local x86_64 AppImage
+=============================
 
 Experimental Ubuntu 22.04 baseline recipe
 -----------------------------------------
@@ -46,7 +46,8 @@ The earlier candidate predates this change; the newer graphics-fix candidate inc
 the texts. These files
 are not complete source or a source offer. Enabled features do not prove runtime
 driver availability, native presentation, hardware decoding, or native Wayland
-support. Existing output naming remains unchanged.
+support. The default output is zaptux-0.0.3-linux-x86_64.appimage; update the
+version in both builders for future releases.
 
 An older Ubuntu-baseline experiment, SHA-256
 f92a9e9ee5b58bae86fdc4bbe18936e8bbb8033bf34a3246ee79434245d41e2d, passed
@@ -75,8 +76,8 @@ systems. The builder does not download, install, or publish anything.
 
   python3 -m pip install --target /path/to/empty-streamlink-stage 'streamlink==8.6.3'
   python3 packaging/build-appimage.py --streamlink-site /path/to/empty-streamlink-stage --runtime /path/to/type-2-runtime-x86_64
-  ./build/ZapTux-0.0.2-beta-x86_64.AppImage --appimage-extract-and-run --package-check
-  ./build/ZapTux-0.0.2-beta-x86_64.AppImage
+  ./build/zaptux-0.0.3-linux-x86_64.appimage --appimage-extract-and-run --package-check
+  ./build/zaptux-0.0.3-linux-x86_64.appimage
 
 Use the same Python interpreter for pip and the builder. Start with a new empty
 stage and install no extras: pip resolves Streamlink's required transitive dependencies

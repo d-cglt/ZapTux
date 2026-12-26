@@ -1,5 +1,11 @@
 # Candidate source and license review — not clearance
 
+## Release context
+
+The 0.0.3 beta is public and marked as the latest regular release. Its tested graphics-fix AppImage is identified in the [roadmap](../ROADMAP.md); the release asset is named `zaptux-0.0.3-linux-x86_64.appimage`. Fedora and Ubuntu VM graphics checks do not establish hardware decoding, audio or online playback. Software and Software (low) have not been fully tested on Ubuntu.
+
+The reviews below are historical and artifact-specific: publication does not resolve their findings or constitute license clearance. The essential third-party notice and source review, including recipient access, remains incomplete. The earlier 0.0.3 candidate discussed immediately below is not the tested graphics-fix artifact.
+
 ## Ubuntu 0.0.3 GPL-mode candidate — notice gap
 
 The candidate at `build/ubuntu-2204-003-candidate-20261221/` has SHA-256

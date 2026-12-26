@@ -19,7 +19,8 @@ printf '%s\n' 'Experimental build: APT and image provenance are not locked or au
 date -u
 cat /etc/os-release
 # The final publisher uses hard links; fail before downloads and compilation.
-python3 -I /src/packaging/ubuntu-build-support.py output /out/ZapTux-ubuntu2204-x86_64.AppImage
+output=/out/zaptux-0.0.3-linux-x86_64.appimage
+python3 -I /src/packaging/ubuntu-build-support.py output "$output"
 (cd /inputs && sha256sum -c /src/packaging/ubuntu-2204-inputs.sha256)
 cp /src/packaging/ubuntu-2204-inputs.sha256 /out/input-sha256.txt
 # Reject source symlinks: the general builder follows them but this manifest
@@ -73,9 +74,9 @@ EOF
 chmod 755 /usr/local/bin/qtpaths6
 export PYTHONPATH="$work/app-python"
 export LD_LIBRARY_PATH="$work/app-python/PySide6/Qt/lib:/usr/local/lib"
-python3 /src/packaging/build-appimage.py --runtime /inputs/runtime-x86_64 --streamlink-site "$work/streamlink" --mpv-notice-source "$work/mpv-0.36.0" --output /out/ZapTux-ubuntu2204-x86_64.AppImage
-sha256sum /out/ZapTux-ubuntu2204-x86_64.AppImage > /out/artifact-sha256.txt
+python3 /src/packaging/build-appimage.py --runtime /inputs/runtime-x86_64 --streamlink-site "$work/streamlink" --mpv-notice-source "$work/mpv-0.36.0" --output "$output"
+sha256sum "$output" > /out/artifact-sha256.txt
 # A failed or timed-out check leaves the artifact for diagnosis but fails the build.
-python3 -I /src/packaging/ubuntu-build-support.py check /out/ZapTux-ubuntu2204-x86_64.AppImage 2>&1 | tee /out/package-check.log
+python3 -I /src/packaging/ubuntu-build-support.py check "$output" 2>&1 | tee /out/package-check.log
 python3 -I /src/packaging/ubuntu-build-support.py manifest /src > /out/source-after-sha256.txt
 cmp /out/source-sha256.txt /out/source-after-sha256.txt || { echo 'Source changed during build' >&2; exit 1; }
