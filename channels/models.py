@@ -81,6 +81,7 @@ class Settings:
     volume: int = 100
     render_resolution: str = "auto"
     playback_diagnostics: bool = False
+    render_mode: str | None = "auto"
 
     def __post_init__(self):
         if type(self.fullscreen) is not bool:
@@ -101,10 +102,13 @@ class Settings:
             ("aspect_ratio", {"auto", "16:9", "4:3"}),
             ("banner_mode", {"auto", "always"}),
             ("render_resolution", {"auto", "auto_session", "720p", "1080p", "1440p", "2160p"}),
+
         ):
             value = getattr(self, field)
             if not isinstance(value, str) or value not in choices:
                 raise ValidationError(f"invalid {field}")
+        if self.render_mode is not None and (not isinstance(self.render_mode, str) or self.render_mode not in {"auto", "hardware", "software", "software_low"}):
+            raise ValidationError("invalid render_mode")
         if type(self.startup_channel_number) is not int or not 0 <= self.startup_channel_number <= 2147483647:
             raise ValidationError("startup_channel_number must be a non-negative 32-bit integer")
         if type(self.auto_remove_after) is not int or not 0 <= self.auto_remove_after <= 2147483647:
@@ -134,7 +138,7 @@ class Settings:
         required = {"fullscreen", "last_channel", "channels"}
         optional = {"separators", "startup_window", "startup_channel", "startup_channel_number",
                     "always_on_top", "import_shuffle", "aspect_ratio", "borderless_windowed", "borderless_geometry",
-                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume", "render_resolution", "playback_diagnostics"}
+                    "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume", "render_resolution", "playback_diagnostics", "render_mode"}
         if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional:
             raise ValidationError("settings must contain fullscreen, last_channel and channels, with only known optional fields")
         if not isinstance(data["channels"], list):
@@ -151,7 +155,8 @@ class Settings:
         options = {key: data[key] for key in optional if key in data}
         # Missing fields in existing files keep their historical behavior.
         for key, value in (("import_shuffle", False), ("borderless_windowed", False),
-                           ("auto_remove_after", 0), ("offline_check_interval_days", 0)):
+                           ("auto_remove_after", 0), ("offline_check_interval_days", 0),
+                           ("render_mode", None)):
             options.setdefault(key, value)
         if options.get("aspect_ratio") == "auto":
             options["aspect_ratio"] = "16:9"

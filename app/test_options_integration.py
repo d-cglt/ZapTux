@@ -1,13 +1,14 @@
 """Integration coverage for startup and live viewing options."""
 
 from dataclasses import asdict, replace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog
 
 from app import app_test_support
 from channels import Channel, ConfigError, Settings
+from virtual_tv.discovery import Media
 
 
 class OptionsIntegrationTests(app_test_support.AppTestCase):
@@ -159,6 +160,137 @@ class OptionsIntegrationTests(app_test_support.AppTestCase):
                 self.assertTrue(window.isVisible())
                 self.assertEqual(window.isFullScreen(), fullscreen)
                 self.assertEqual(window.video_area.aspect, '16:9')
+
+    def test_native_style_changes_save_before_deferred_shutdown_without_flag_changes(self):
+        for field in ('always_on_top', 'borderless_windowed'):
+            for initial in (False, True):
+                with self.subTest(field=field, initial=initial):
+                    self.store.save(self.settings(**{field: initial}))
+                    window = self.window()
+                    old = window.video
+                    old._native_parent = 123
+                    old.defer_shutdown = True
+                    flags = window.windowFlags()
+                    data = asdict(window.settings)
+                    data['channels'] = list(data['channels'])
+                    data['separators'] = list(data['separators'])
+                    data[field] = not initial
+                    with patch.dict('os.environ', {}, clear=False), patch('main.SetupDialog') as dialog, \
+                            patch.object(window, 'setWindowFlag', wraps=window.setWindowFlag) as flag:
+                        dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+                        dialog.return_value.result_settings.return_value = data
+                        window.open_setup()
+                        self.assertFalse(window.setup_open)
+                        self.assertTrue(window.restart_requested)
+                        self.assertFalse(window.closing)
+                        self.assertEqual(getattr(self.store.load(), field), not initial)
+                        window.apply_window_style(False)
+                        flag.assert_not_called()
+                        self.assertEqual(window.windowFlags(), flags)
+                        self.app.processEvents()
+                    self.assertTrue(window.closing)
+                    self.assertFalse(window.shutdown_complete)
+                    self.assertTrue(old.stopped)
+                    old.shutdown_finished.emit()
+                    self.assertTrue(window.shutdown_complete)
+                    self.assertIs(window.video, old)
+
+    def test_style_restart_only_for_saved_accepted_native_changes(self):
+        for native, change, accepted, fail in ((True, False, True, False), (False, True, True, False),
+                                                (True, True, False, False), (True, True, True, True)):
+            with self.subTest(native=native, change=change, accepted=accepted, fail=fail):
+                self.store.save(self.settings(borderless_windowed=False))
+                window = self.window()
+                old = window.video
+                old._native_parent = 123 if native else None
+                data = asdict(window.settings)
+                data['channels'] = list(data['channels'])
+                data['separators'] = list(data['separators'])
+                data['always_on_top'] = change
+                with patch('main.SetupDialog') as dialog, patch('main.QMessageBox.warning') as warning, \
+                        patch.object(self.store, 'save', side_effect=ConfigError('save failed') if fail else None,
+                                     wraps=None if fail else self.store.save):
+                    dialog.return_value.exec.return_value = (QDialog.DialogCode.Accepted if accepted
+                                                              else QDialog.DialogCode.Rejected)
+                    dialog.return_value.result_settings.return_value = data
+                    window.open_setup()
+                    self.app.processEvents()
+                    self.assertEqual(warning.called, fail)
+                self.assertFalse(window.restart_requested)
+                self.assertFalse(window.closing)
+                self.assertIs(window.video, old)
+                self.assertFalse(old.stopped)
+                if not native and change:
+                    self.assertTrue(window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+                window.close()
+                self.app.processEvents()
+
+    def test_restart_shutdown_waits_for_video_discovery_probe_and_session_save(self):
+        self.store.save(self.settings(borderless_windowed=False))
+        window = self.window()
+        window.video._native_parent = 123
+        window.video.defer_shutdown = True
+        window.session_path.parent.mkdir(parents=True, exist_ok=True)
+        window.session_path.write_text('{"version":1,"entries":{}}')
+        discovery, probe = MagicMock(), MagicMock()
+        window.discovery_workers.add(discovery)
+        window.offline_probe_worker = probe
+        data = asdict(window.settings)
+        data['channels'] = list(data['channels'])
+        data['separators'] = list(data['separators'])
+        data['always_on_top'] = True
+        with patch('main.SetupDialog') as dialog, patch('main.SaveWorker') as save:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = data
+            window.open_setup()
+            self.app.processEvents()
+            discovery.cancel.assert_called_once()
+            probe.cancel.assert_called_once()
+            save.return_value.start.assert_called_once()
+            window.video.shutdown_finished.emit()
+            self.assertFalse(window.shutdown_complete)
+            window.discovery_workers.clear()
+            window.offline_probe_worker = None
+            window.finish_close_if_ready()
+            self.assertFalse(window.shutdown_complete)
+            window.on_session_save_finished()
+            self.assertTrue(window.shutdown_complete)
+
+    def test_restart_persists_remapped_selection(self):
+        self.store.save(self.settings(borderless_windowed=False))
+        window = self.window()
+        window.video._native_parent = 123
+        data = asdict(window.settings)
+        data['channels'] = list(data['channels'])
+        data['channels'][0]['number'] = 7
+        data['separators'] = list(data['separators'])
+        data['_channel_number_map'] = {1: 7}
+        data['always_on_top'] = True
+        with patch('main.SetupDialog') as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = data
+            window.open_setup()
+        self.assertTrue(window.restart_requested)
+        self.assertEqual(self.store.load().last_channel, 7)
+
+    def test_appimage_requires_manual_restart_after_save(self):
+        self.store.save(self.settings(borderless_windowed=False))
+        window = self.window()
+        window.video._native_parent = 123
+        data = asdict(window.settings)
+        data['channels'] = list(data['channels'])
+        data['separators'] = list(data['separators'])
+        data['always_on_top'] = True
+        with patch.dict('os.environ', {'APPIMAGE': '/some/image'}), patch('main.SetupDialog') as dialog, \
+                patch('main.QMessageBox.information') as notice:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = data
+            window.open_setup()
+            self.app.processEvents()
+            notice.assert_called_once()
+            self.assertIn('manually', notice.call_args.args[2])
+            self.assertTrue(window.closing)
+            self.assertTrue(self.store.load().always_on_top)
 
     def test_disabling_borderless_saves_its_geometry(self):
         self.store.save(self.settings(borderless_windowed=True))

@@ -28,7 +28,7 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual(dialog.auto_remove_after.value(), 3)
         self.assertEqual(dialog.offline_check_interval_days.value(), 3)
         self.assertEqual(dialog.youtube_max_height.currentData(), 0)
-        self.assertEqual(dialog.render_resolution.currentData(), "auto")
+        self.assertIsNone(dialog.render_mode.currentData())
         self.assertFalse(dialog.playback_diagnostics.isChecked())
         self.assertFalse(dialog.startup_channel_number.isEnabled())
         self.assertTrue(dialog.borderless_windowed.isChecked())
@@ -48,7 +48,8 @@ class OptionsTests(unittest.TestCase):
         self.assertFalse(result["auto_renumber"])
         self.assertEqual(result["offline_check_interval_days"], 3)
         self.assertEqual(result["youtube_max_height"], 0)
-        self.assertEqual(result["render_resolution"], "auto")
+        self.assertIsNone(result["render_mode"])
+        self.assertNotIn("render_resolution", result)
         self.assertIs(result["playback_diagnostics"], False)
         self.assertTrue(result["fullscreen"])
         result["other"]["value"] = 4
@@ -172,36 +173,62 @@ class OptionsTests(unittest.TestCase):
         dialog.reject()
         self.assertIsNone(dialog.result_settings())
 
-    def test_render_resolution_load_save_invalid_and_cancel(self):
-        choices = [("Auto (each video)", "auto"), ("Auto (until restart)", "auto_session"),
-                   ("720p", "720p"), ("1080p", "1080p"),
-                   ("1440p", "1440p"), ("2160p", "2160p")]
+    def test_render_mode_choices_migration_and_cancel(self):
+        choices = [("Legacy (keep previous resolution)", None), ("Auto", "auto"), ("Hardware", "hardware"),
+                   ("Software", "software"), ("Software (low)", "software_low")]
+        dialog = SetupDialog({})
+        self.assertEqual([(dialog.render_mode.itemText(i), dialog.render_mode.itemData(i))
+                          for i in range(dialog.render_mode.count())], choices)
+        self.assertIn("next video load", dialog.render_mode.toolTip())
         for label, value in choices:
             with self.subTest(value=value):
-                settings = {"render_resolution": value, "youtube_max_height": 480}
+                settings = {"render_mode": value, "render_resolution": "auto_session"}
                 dialog = SetupDialog(settings)
-                self.assertEqual(dialog.render_resolution.currentText(), label)
-                self.assertEqual(dialog.render_resolution.currentData(), value)
+                self.assertEqual(dialog.render_mode.currentText(), label)
                 dialog.accept()
                 result = dialog.result_settings()
                 assert result is not None
-                self.assertEqual(result["render_resolution"], value)
-                self.assertEqual(result["youtube_max_height"], 480)
-                self.assertEqual(settings, {"render_resolution": value, "youtube_max_height": 480})
-        for value in ("", "Auto", "480p", 720, True, None, [], {}):
-            with self.subTest(invalid=value):
-                self.assertEqual(SetupDialog({"render_resolution": value}).render_resolution.currentData(), "auto")
-        dialog = SetupDialog({})
-        self.assertEqual([(dialog.render_resolution.itemText(i), dialog.render_resolution.itemData(i))
-                          for i in range(dialog.render_resolution.count())], choices)
-        self.assertIn("adaptive cap across channels and videos until the application restarts", dialog.render_resolution.toolTip())
-        dialog.render_resolution.setCurrentIndex(dialog.render_resolution.findData("auto_session"))
+                self.assertEqual(result["render_mode"], value)
+                self.assertEqual(result["render_resolution"], "auto_session")
+                self.assertEqual(settings, {"render_mode": value, "render_resolution": "auto_session"})
+        for resolution in ("auto", "auto_session", "720p", "1080p", "1440p", "2160p", "future"):
+            with self.subTest(legacy_resolution=resolution):
+                dialog = SetupDialog({"render_resolution": resolution})
+                self.assertIsNone(dialog.render_mode.currentData())
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertIsNone(result["render_mode"])
+                self.assertEqual(result["render_resolution"], resolution)
+                dialog = SetupDialog({"render_resolution": resolution})
+                dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("hardware"))
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual(result["render_mode"], "hardware")
+                self.assertEqual(result["render_resolution"], resolution)
+        for value in ("future", "", 720, True, [], {}):
+            with self.subTest(unknown=value):
+                dialog = SetupDialog({"render_mode": value})
+                self.assertIsNone(dialog.render_mode.currentData())
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual(result["render_mode"], value)
+                dialog = SetupDialog({"render_mode": value})
+                dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("auto"))
+                dialog.accept()
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual(result["render_mode"], "auto")
+        dialog = SetupDialog({"render_mode": "future"})
+        dialog.render_mode.activated.emit(dialog.render_mode.currentIndex())
         dialog.accept()
         result = dialog.result_settings()
         assert result is not None
-        self.assertEqual(result["render_resolution"], "auto_session")
+        self.assertIsNone(result["render_mode"])
         dialog = SetupDialog({})
-        dialog.render_resolution.setCurrentIndex(dialog.render_resolution.findData("1080p"))
+        dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("software_low"))
         dialog.reject()
         self.assertIsNone(dialog.result_settings())
 
@@ -213,7 +240,9 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(dialog.playback_diagnostics.isChecked(), value)
                 dialog.playback_diagnostics.setChecked(not value)
                 dialog.accept()
-                self.assertEqual(dialog.result_settings()["playback_diagnostics"], not value)
+                result = dialog.result_settings()
+                assert result is not None
+                self.assertEqual(result["playback_diagnostics"], not value)
                 self.assertEqual(settings["playback_diagnostics"], value)
         for value in (0, 1, "true", None):
             self.assertFalse(SetupDialog({"playback_diagnostics": value}).playback_diagnostics.isChecked())
@@ -272,9 +301,9 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual([dialog.aspect_ratio.itemData(i) for i in range(dialog.aspect_ratio.count())], ["16:9", "4:3"])
         self.assertEqual([(dialog.banner_mode.itemText(i), dialog.banner_mode.itemData(i)) for i in range(dialog.banner_mode.count())],
                          [("Auto-hide", "auto"), ("Always shown", "always")])
-        label = options.labelForField(dialog.render_resolution)
+        label = options.labelForField(dialog.render_mode)
         assert isinstance(label, QLabel)
-        self.assertEqual(label.text(), "Rendering resolution")
+        self.assertEqual(label.text(), "Rendering")
         label = options.labelForField(dialog.banner_mode)
         assert isinstance(label, QLabel)
         self.assertEqual(label.text(), "Channel banner (Spacebar)")

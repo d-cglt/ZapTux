@@ -266,7 +266,8 @@ class RealOfflineStaticTests(app_test_support.AppTestCase):
         from mpv_handoff.video import VideoWidget
 
         self.store.save(Settings(False, 1, (Channel(1, 'Missing', 'file',
-                                                    str(Path(self.temp.name) / 'missing.mp4')),)))
+                                                    str(Path(self.temp.name) / 'missing.mp4')),),
+                                 render_mode=None))
         window = Window(self.store, lambda parent: VideoWidget(parent, audio='null', frame_size=(160, 90)),
                         cache_path=Path(self.temp.name) / 'cache' / 'metadata.json')
         window.show()

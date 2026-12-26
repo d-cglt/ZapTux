@@ -63,6 +63,8 @@ class Video(QWidget):
         self.volume = 100
         self.render_resolution = 'auto'
         self.render_resolution_calls = []
+        self.render_mode = None
+        self.render_mode_calls = []
         self._session_render_cap = None
         self.metrics_enabled = False
         self.metrics_enabled_calls = []
@@ -76,6 +78,10 @@ class Video(QWidget):
                 'gui_acquired_fps': 0.0, 'window_seconds': 0.0, 'window_gui_acquired_frames': 0,
                 'window_gui_acquired_fps': 0.0, 'source_fps': None, 'target_fps': None, 'efficiency_percent': None,
                 'render_size': None}
+
+    def set_render_mode(self, value):
+        self.render_mode = value
+        self.render_mode_calls.append(value)
 
     def set_render_resolution(self, value):
         self.render_resolution_calls.append(value)

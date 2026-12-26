@@ -145,6 +145,19 @@ def check_multimedia_dependency(name, source, stage):
             raise RuntimeError(f'FFmpeg dependency resolved outside the selected stack: {name} => {source}')
 
 
+def seed_xcb_shape(lib, loader_cache):
+    # Python loads this dynamically, so it may not appear in ELF dependencies.
+    soname = 'libxcb-shape.so.0'
+    prefix = f'{soname} (libc6,x86-64) => '
+    source = next((Path(line.strip().removeprefix(prefix)) for line in loader_cache.splitlines()
+                   if line.strip().startswith(prefix)), None)
+    if source is None or not source.is_file():
+        raise RuntimeError(f'{soname} x86-64 not found in ldconfig cache')
+    target = lib / soname
+    shutil.copy2(source.resolve(), target)
+    return target
+
+
 def seed_sdl3(sdl2, lib, share, loader_cache, notice=Path('/usr/share/licenses/SDL3/LICENSE.txt')):
     # Fedora's sdl2-compat loads SDL3 with dlopen, which ldd cannot see.
     soname = 'libSDL3.so.0'
@@ -263,6 +276,19 @@ def prepare_output(requested):
     return output
 
 
+def copy_mpv_notices(source, share):
+    """Copy notices from the caller-identified source, not from an unrelated host."""
+    names = ('Copyright', 'LICENSE.GPL', 'LICENSE.LGPL')
+    for name in names:
+        path = source / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'mpv notice missing or empty: {path}')
+    target = share / 'licenses/mpv'
+    target.mkdir(parents=True)
+    for name in names:
+        shutil.copyfile(source / name, target / name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime', required=True, type=Path, help='type-2 AppImage runtime for this architecture')
@@ -271,6 +297,8 @@ def main():
                         help='isolated pip --target directory containing Streamlink and dependencies')
     parser.add_argument('--ffmpeg-prefix', type=Path, help='experimental staged no-FDK FFmpeg 9 prefix (bin/ and lib/)')
     parser.add_argument('--mpv-prefix', type=Path, help='staged matching mpv CLI and libmpv (requires --ffmpeg-prefix)')
+    parser.add_argument('--mpv-notice-source', type=Path,
+                        help='matching mpv source directory containing Copyright and license texts')
     args = parser.parse_args()
     try:
         output = prepare_output(args.output or DEFAULT_OUTPUT)
@@ -341,6 +369,8 @@ def main():
         shutil.copy2(PACKAGING / 'ICON-LICENSE.txt', share / 'ICON-LICENSE.txt')
         shutil.copy2(PACKAGING / 'MIMALLOC-NOTICE.txt', share / 'MIMALLOC-NOTICE.txt')
         shutil.copy2(ROOT / 'LICENSE', share / 'ZAPTUX-LICENSE.txt')
+        if args.mpv_notice_source is not None:
+            copy_mpv_notices(args.mpv_notice_source, share)
         code = share / 'zaptux'
         code.mkdir()
         for name in ('app', 'channels', 'mpv_handoff', 'setup_ui', 'virtual_tv', 'assets'):
@@ -380,6 +410,7 @@ def main():
         if not mpv:
             raise RuntimeError('libmpv.so.2 not found in ldconfig cache')
         shutil.copy2(Path(mpv).resolve(), lib / 'libmpv.so.2')
+        seed_xcb_shape(lib, loader_cache)
         if stage is not None:
             for name in FFMPEG_LIBRARIES:
                 shutil.copy2(stage[name], lib / name)

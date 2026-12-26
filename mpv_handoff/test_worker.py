@@ -12,7 +12,12 @@ from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import worker
-from frame_config import DEFAULT_FRAME_SIZE, FRAME_HEADER, FRAME_STORAGE, frame_dimensions
+from frame_config import (
+    DEFAULT_FRAME_SIZE,
+    FRAME_HEADER,
+    FRAME_STORAGE,
+    frame_dimensions,
+)
 
 
 class RenderStatsTests(unittest.TestCase):
@@ -23,7 +28,7 @@ class RenderStatsTests(unittest.TestCase):
         core.property_string.assert_called_once_with(b'container-fps')
 
     def test_fallback_and_invalid_rates(self):
-        for invalid in (None, 'unavailable', '', '0', '-1', 'nan', 'inf', '-inf', '1e999'):
+        for invalid in (None, 'unavailable', '', '0', '-1', '0.099', '240.01', 'nan', 'inf', '-inf', '1e999'):
             with self.subTest(invalid=invalid):
                 core = Mock()
                 core.property_string.side_effect = [invalid, '23.976']
@@ -40,12 +45,43 @@ class RenderStatsTests(unittest.TestCase):
             self.assertEqual(worker.source_fps(core), float(rate))
             core.property_string.assert_called_once_with(b'container-fps')
 
+    def test_selected_decoder_normalization_and_privacy(self):
+        core = Mock()
+        for raw, expected in [(' NO ', 'no'), ('VAAPI-Copy', 'vaapi-copy'),
+                              ('cuda', 'cuda'), ('d3d11va_copy', 'd3d11va_copy'),
+                              (None, None), ('', None), ('https://example.com/secret', None),
+                              ('vaapi\nsecret', None), ('a' * 65, None), (123, None)]:
+            with self.subTest(raw=raw):
+                core.property_string.return_value = raw
+                self.assertEqual(worker.selected_hwdec(core), expected)
+                core.property_string.assert_called_with(b'hwdec-current')
+
     def test_reply_and_backpressure(self):
         core = Mock()
-        core.property_string.side_effect = [None, None]
+        core.property_string.side_effect = [None, None, ' VAAPI ']
         send = Mock(side_effect=BlockingIOError())
         worker.send_render_stats(send, core, 42)
-        send.assert_called_once_with('render_stats', request=42, source_fps=None)
+        send.assert_called_once_with('render_stats', request=42, source_fps=None, hwdec_current='vaapi')
+
+
+class BufferingEventTests(unittest.TestCase):
+    def test_native_cache_property_flag_and_unavailable(self):
+        core = worker.Core.__new__(worker.Core)
+        core.handle = 1
+        for value in (0, 1):
+            flag = worker.C.c_int(value)
+            prop = worker.EventProperty(b'paused-for-cache', 3, worker.C.cast(worker.C.pointer(flag), worker.C.c_void_p))
+            event = worker.Event(22, 0, 0, worker.C.cast(worker.C.pointer(prop), worker.C.c_void_p))
+            core._wait_event = Mock(return_value=worker.C.pointer(event))
+            result = core.poll_event()
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertIs(result['buffering'], bool(value))
+        prop.format = 0
+        result = core.poll_event()
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIsNone(result['buffering'])
 
 
 class ExtractorLogTests(unittest.TestCase):
@@ -113,6 +149,264 @@ class FrameDimensionsTests(unittest.TestCase):
                 frame_dimensions(size)
 
 
+class EventDeliveryTests(unittest.TestCase):
+    def test_loaded_is_retried_after_backpressure(self):
+        class Socket:
+            blocked = True
+            packets = []
+
+            def send(self, packet):
+                if self.blocked:
+                    raise BlockingIOError()
+                self.packets.append(json.loads(packet))
+                return len(packet)
+
+        sock = Socket()
+        delivery = worker.EventDelivery(sock)
+        delivery.send('loaded', backend='software')
+        sock.blocked = False
+        delivery.flush()
+        self.assertEqual(sock.packets, [{'kind': 'loaded', 'backend': 'software'}])
+
+
+    def test_real_full_socket_retries_critical_before_optional_frame(self):
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(sender.close)
+        self.addCleanup(receiver.close)
+        sender.setblocking(False)
+        receiver.setblocking(False)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        while True:
+            try:
+                sender.send(b'filler')
+            except BlockingIOError:
+                break
+        delivery = worker.EventDelivery(sender)
+        with self.assertRaises(BlockingIOError):
+            delivery.send('frame')
+        delivery.send('loaded', backend='software')
+        delivery.send('mute_ack', request=7, mute='yes')
+        with self.assertRaises(BlockingIOError):
+            delivery.send('frame')
+        while True:
+            try:
+                receiver.recv(4096)
+            except BlockingIOError:
+                break
+        self.assertTrue(delivery.flush())
+        delivery.send('frame')
+        self.assertEqual([json.loads(receiver.recv(4096))['kind'] for _ in range(3)],
+                         ['loaded', 'mute_ack', 'frame'])
+
+    def test_all_critical_events_retain_fifo_while_optional_events_wait(self):
+        sock = Mock()
+        sock.send.side_effect = BlockingIOError()
+        delivery = worker.EventDelivery(sock)
+        kinds = ('native_window', 'loaded', 'native_ready', 'volume_ack', 'mute_ack', 'error')
+        for kind in kinds:
+            delivery.send(kind)
+        for kind in ('frame', 'buffering', 'render_stats', 'extractor_diagnostic'):
+            with self.assertRaises(BlockingIOError):
+                delivery.send(kind)
+        sock.send.reset_mock(side_effect=True)
+        self.assertTrue(delivery.flush())
+        self.assertEqual([json.loads(call.args[0])['kind'] for call in sock.send.call_args_list], list(kinds))
+
+    def test_packet_limit_matches_receiver_for_critical_and_optional(self):
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(sender.close)
+        self.addCleanup(receiver.close)
+        delivery = worker.EventDelivery(sender)
+        for kind in ('loaded', 'render_stats'):
+            prefix = len(json.dumps({'kind': kind, 'detail': ''}).encode())
+            delivery.send(kind, detail='x' * (4096 - prefix))
+            packet = receiver.recv(4096)
+            self.assertEqual(len(packet), 4096)
+            self.assertEqual(json.loads(packet)['kind'], kind)
+            with self.assertRaises(worker.EventQueueOverflow if kind == 'loaded' else BlockingIOError):
+                delivery.send(kind, detail='x' * (4097 - prefix))
+            if kind == 'loaded':
+                self.assertTrue(delivery.flush())
+                self.assertEqual(json.loads(receiver.recv(4096))['detail'], 'worker event queue overflow')
+
+    def test_pending_buffering_blocks_frame_until_sticky_state_is_sent(self):
+        sock = Mock()
+        delivery = worker.EventDelivery(sock)
+        delivery.send('loaded')
+        sock.reset_mock()
+        sock.send.side_effect = BlockingIOError()
+        delivery.update_buffering(True)
+        delivery.flush()
+        delivery.update_buffering(None)
+        delivery.update_buffering(False)
+        sock.send.reset_mock(side_effect=True)
+        with self.assertRaises(BlockingIOError):
+            delivery.send('frame')
+        sock.send.assert_not_called()
+        delivery.flush()
+        delivery.send('frame')
+        self.assertEqual([json.loads(call.args[0]) for call in sock.send.call_args_list],
+                         [{'kind': 'buffering', 'active': False, 'interrupted': True}, {'kind': 'frame'}])
+
+    def test_buffering_send_and_concurrent_frame_are_serialized(self):
+        entered = threading.Event()
+        release = threading.Event()
+        frame_started = threading.Event()
+        packets = []
+        class Socket:
+            def send(self, packet):
+                event = json.loads(packet)
+                if event['kind'] == 'buffering':
+                    entered.set()
+                    if not release.wait(2):
+                        raise RuntimeError('test did not release buffering send')
+                packets.append(event)
+                return len(packet)
+        delivery = worker.EventDelivery(Socket())
+        delivery.send('loaded')
+        delivery.send('frame')  # A frame already sent cannot be recalled.
+        delivery.update_buffering(True)
+        flush_thread = threading.Thread(target=delivery.flush)
+        def send_frame():
+            frame_started.set()
+            delivery.send('frame')
+        frame_thread = threading.Thread(target=send_frame)
+        flush_thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            frame_thread.start()
+            self.assertTrue(frame_started.wait(1))
+            self.assertEqual([packet['kind'] for packet in packets], ['loaded', 'frame'])
+        finally:
+            release.set()
+            flush_thread.join(2)
+            if frame_thread.ident is not None:
+                frame_thread.join(2)
+        self.assertFalse(flush_thread.is_alive())
+        self.assertFalse(frame_thread.is_alive())
+        self.assertEqual([packet['kind'] for packet in packets], ['loaded', 'frame', 'buffering', 'frame'])
+
+    def test_overflow_is_bounded_and_reported_after_retained_packets(self):
+        sock = Mock()
+        sock.send.side_effect = BlockingIOError()
+        delivery = worker.EventDelivery(sock)
+        for request in range(delivery.LIMIT):
+            delivery.send('mute_ack', request=request)
+        with self.assertRaises(worker.EventQueueOverflow):
+            delivery.send('mute_ack', request=delivery.LIMIT)
+        self.assertEqual(len(delivery.pending), delivery.LIMIT)
+        sock.send.reset_mock(side_effect=True)
+        self.assertTrue(delivery.flush())
+        packets = [json.loads(call.args[0]) for call in sock.send.call_args_list]
+        self.assertEqual([p['request'] for p in packets[:-1]], list(range(delivery.LIMIT)))
+        self.assertEqual(packets[-1], {'kind': 'error', 'detail': 'worker event queue overflow'})
+
+    def test_oversized_critical_packet_reports_overflow(self):
+        sock = Mock()
+        delivery = worker.EventDelivery(sock)
+        with self.assertRaises(worker.EventQueueOverflow):
+            delivery.send('error', detail='x' * delivery.MAX_PACKET)
+        self.assertTrue(delivery.flush())
+        self.assertEqual(json.loads(sock.send.call_args.args[0])['detail'], 'worker event queue overflow')
+
+    def test_terminal_events_retry_and_terminal_wait_is_bounded(self):
+        for release in (True, False):
+            with self.subTest(release=release), tempfile.TemporaryFile() as frames:
+                core = Mock()
+                core.handle = 1
+                core.render_context = worker.C.c_void_p()
+                core._render_create.return_value = 0
+                core.property_string.return_value = 'yes'
+                core.poll_event.side_effect = [{'id': 8}, {'id': 7, 'reason': 0, 'file_error': 0}, None]
+                real_socket = socket.socket
+                blocked = threading.Event()
+                can_send = threading.Event()
+                class GatedSocket:
+                    def __init__(self, *, fileno):
+                        self.socket = real_socket(fileno=fileno)
+                    def __getattr__(self, name):
+                        return getattr(self.socket, name)
+                    def send(self, packet):
+                        if not can_send.is_set():
+                            blocked.set()
+                            raise BlockingIOError()
+                        return self.socket.send(packet)
+                os.posix_fallocate(frames.fileno(), 0, FRAME_STORAGE)
+                parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                parent.settimeout(1)
+                parent.send(json.dumps({'source': 'source', 'audio': 'null', 'frame_size': [2, 2]}).encode())
+                with patch.object(worker, 'Core', return_value=core), patch.object(worker.socket, 'socket', GatedSocket):
+                    thread = threading.Thread(target=worker.run, args=(child.detach(), frames.fileno()))
+                    thread.start()
+                    try:
+                        self.assertTrue(blocked.wait(1))
+                        if release:
+                            can_send.set()
+                            self.assertEqual(json.loads(parent.recv(4096))['kind'], 'loaded')
+                            self.assertEqual(json.loads(parent.recv(4096))['error_kind'], 'end_file')
+                        thread.join(1)
+                        self.assertFalse(thread.is_alive(), 'terminal delivery did not time out')
+                    finally:
+                        parent.close()
+                        thread.join(3)
+
+    def test_worker_services_stop_with_full_socket_and_pending_volume(self):
+        class Core:
+            def __init__(self):
+                self.handle = 1
+                self.render_context = worker.C.c_void_p()
+                self.volume_set = threading.Event()
+            def check(self, code):
+                pass
+            def _render_create(self, context, handle, params):
+                worker.C.cast(context, worker.C.POINTER(worker.C.c_void_p))[0] = 1
+                return 0
+            def _render_callback(self, *args):
+                pass
+            def _render_free(self, *args):
+                pass
+            def _destroy(self, *args):
+                pass
+            def load(self, *args):
+                pass
+            def poll_event(self):
+                return None
+            def set_volume(self, value):
+                self.volume_set.set()
+            def property_string(self, name):
+                return '50'
+
+        core = Core()
+        real_socket = socket.socket
+        blocked = threading.Event()
+        class FullSocket:
+            def __init__(self, *, fileno):
+                self.socket = real_socket(fileno=fileno)
+            def __getattr__(self, name):
+                return getattr(self.socket, name)
+            def send(self, packet):
+                blocked.set()
+                raise BlockingIOError()
+
+        with tempfile.TemporaryFile() as frames:
+            os.posix_fallocate(frames.fileno(), 0, FRAME_STORAGE)
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            parent.send(json.dumps({'source': 'source', 'audio': 'null', 'frame_size': [2, 2]}).encode())
+            with patch.object(worker, 'Core', return_value=core), patch.object(worker.socket, 'socket', FullSocket):
+                thread = threading.Thread(target=worker.run, args=(child.detach(), frames.fileno()))
+                thread.start()
+                try:
+                    parent.send(json.dumps({'kind': 'volume', 'value': 50}).encode())
+                    self.assertTrue(core.volume_set.wait(3))
+                    self.assertTrue(blocked.wait(3))
+                    parent.send(json.dumps({'kind': 'stop'}).encode())
+                    thread.join(1)
+                    self.assertFalse(thread.is_alive(), 'full socket prevented stop')
+                finally:
+                    parent.close()
+                    thread.join(3)
+
+
 class RenderContentionTests(unittest.TestCase):
     def test_locked_frame_is_not_rerendered_and_new_updates_replace_it(self):
         class FakeCore:
@@ -155,7 +449,7 @@ class RenderContentionTests(unittest.TestCase):
                 return self.events.pop(0) if self.events else None
 
             def property_string(self, name):
-                return {b'container-fps': None, b'estimated-vf-fps': '25.0'}[name]
+                return {b'container-fps': None, b'estimated-vf-fps': '25.0', b'hwdec-current': 'no'}[name]
 
         def wait_for(predicate):
             end = time.monotonic() + 3
@@ -168,6 +462,23 @@ class RenderContentionTests(unittest.TestCase):
         core = FakeCore()
         writes = []
         real_mmap = worker.mmap.mmap
+        real_socket = socket.socket
+        block_buffering = threading.Event()
+        blocked_send = threading.Event()
+
+        class BufferingSocket:
+            def __init__(self, *, fileno):
+                self.socket = real_socket(fileno=fileno)
+
+            def __getattr__(self, name):
+                return getattr(self.socket, name)
+
+            def send(self, packet):
+                if json.loads(packet).get('kind') == 'buffering' and block_buffering.is_set():
+                    blocked_send.set()
+                    raise BlockingIOError()
+                return self.socket.send(packet)
+
         class RecordingMap:
             def __init__(self, fd, size):
                 self.mapping = real_mmap(fd, size)
@@ -183,7 +494,8 @@ class RenderContentionTests(unittest.TestCase):
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             parent.send(json.dumps({'source': 'source', 'audio': 'null', 'frame_size': [2, 2]}).encode())
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            with patch.object(worker, 'Core', return_value=core), patch.object(worker.mmap, 'mmap', RecordingMap):
+            with patch.object(worker, 'Core', return_value=core), patch.object(worker.mmap, 'mmap', RecordingMap), \
+                 patch.object(worker.socket, 'socket', BufferingSocket):
                 thread = threading.Thread(target=worker.run, args=(child.detach(), frames.fileno()))
                 thread.start()
                 try:
@@ -192,7 +504,24 @@ class RenderContentionTests(unittest.TestCase):
                     parent.send(json.dumps({'kind': 'render_stats', 'request': 123}).encode())
                     response = json.loads(parent.recv(4096))
                     self.assertEqual(response, {'kind': 'render_stats', 'request': 123,
-                                                'source_fps': 25.0})
+                                                'source_fps': 25.0, 'hwdec_current': 'no'})
+                    core.events.extend([{'id': 22, 'buffering': True}, {'id': 22, 'buffering': False}])
+                    self.assertEqual(json.loads(parent.recv(4096)), {'kind': 'buffering', 'active': True})
+                    self.assertEqual(json.loads(parent.recv(4096)), {'kind': 'buffering', 'active': False})
+                    core.events.append({'id': 22, 'buffering': None})
+                    self.assertEqual(json.loads(parent.recv(4096)), {'kind': 'buffering', 'active': None})
+                    block_buffering.set()
+                    core.events.append({'id': 22, 'buffering': True})
+                    self.assertTrue(blocked_send.wait(3))
+                    parent.send(json.dumps({'kind': 'render_stats', 'request': 124}).encode())
+                    self.assertEqual(json.loads(parent.recv(4096)), {'kind': 'render_stats', 'request': 124,
+                                                                    'source_fps': 25.0, 'hwdec_current': 'no'})
+                    core.events.extend([{'id': 22, 'buffering': None},
+                                        {'id': 22, 'buffering': False}, {'id': 2}])
+                    self.assertTrue(wait_for(lambda: not core.events))
+                    block_buffering.clear()
+                    self.assertEqual(json.loads(parent.recv(4096)), {'kind': 'buffering', 'active': False,
+                                                                    'interrupted': True})
                     callback = core.callback
                     assert callback is not None
                     callback(None)
@@ -212,6 +541,10 @@ class RenderContentionTests(unittest.TestCase):
                     self.assertEqual(writes[:2], [FRAME_HEADER, None])
                     time.sleep(0.05)
                     self.assertEqual(len(core.renders), 3)
+                    block_buffering.set()
+                    blocked_send.clear()
+                    core.events.append({'id': 22, 'buffering': True})
+                    self.assertTrue(blocked_send.wait(3))
                 finally:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
                     parent.send(json.dumps({'kind': 'stop'}).encode())
@@ -221,37 +554,127 @@ class RenderContentionTests(unittest.TestCase):
                     self.assertFalse(thread.is_alive(), 'worker failed to stop')
 
 
+@unittest.skipUnless(os.environ.get('ZAPTUX_LIBMPV') or ctypes.util.find_library('mpv'), 'libmpv required')
+class RealCoreHwdecTests(unittest.TestCase):
+    def test_explicit_software_disables_real_core_hwdec_despite_environment(self):
+        with patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '1', 'ZAPTUX_HWDEC': 'auto-copy'}):
+            core = worker.Core('null', render_backend='software')
+            try:
+                self.assertEqual(core.property_string(b'hwdec'), 'no')
+            finally:
+                done = threading.Event()
+                core.close(done.set)
+                self.assertTrue(done.wait(5), 'core termination timed out')
+
+    def test_invalid_and_unset_override_initialize_real_core(self):
+        for override, expected in (('secret-invalid', 'no'), (None, 'auto-copy')):
+            with self.subTest(override=override):
+                environment = os.environ.copy()
+                environment['ZAPTUX_GL_WORKER'] = '1'
+                environment.pop('ZAPTUX_HWDEC', None)
+                if override is not None:
+                    environment['ZAPTUX_HWDEC'] = override
+                with patch.dict(os.environ, environment, clear=True):
+                    logs = (self.assertLogs('zaptux.mpv_worker', level='WARNING') if override is not None
+                            else self.assertNoLogs('zaptux.mpv_worker', level='WARNING'))
+                    with logs:
+                        core = worker.Core('null')
+                        try:
+                            self.assertEqual(core.property_string(b'hwdec'), expected)
+                        finally:
+                            done = threading.Event()
+                            core.close(done.set)
+                            self.assertTrue(done.wait(5), 'core termination timed out')
+
+
 class CoreAudioTests(unittest.TestCase):
-    def make_core(self, audio, start_offset: float = 0, loop=False, youtube_max_height=0):
+    def make_core(self, audio, start_offset: float = 0, loop=False, youtube_max_height=0, observe_result: int | None = 0, hwdec_result=0, render_backend=None):
         options = []
         initialize = Mock(side_effect=lambda handle: options.append(('initialized', None)) or 0)
         destroy = Mock()
 
         def set_option(handle, key, value):
             options.append((key, value))
+            if key == b'hwdec':
+                return hwdec_result
             return -1 if key == b'ao' and value != b'null' else 0
 
         functions = {
             'mpv_create': Mock(return_value=1),
             'mpv_initialize': initialize,
+            'mpv_observe_property': Mock(return_value=observe_result),
             'mpv_set_option_string': set_option,
             'mpv_error_string': Mock(return_value=b'invalid audio output'),
             'mpv_terminate_destroy': destroy,
         }
         def bind(lib, name, *args):
+            if name == 'mpv_observe_property' and observe_result is None:
+                raise AttributeError(name)
             return functions.get(name, Mock())
 
         with patch.object(ctypes.util, 'find_library', return_value='fake-libmpv'), \
              patch.object(worker.C, 'CDLL'), \
              patch.object(worker, '_bind', side_effect=bind):
             try:
-                core = worker.Core(audio, start_offset, loop, youtube_max_height=youtube_max_height)
+                core = worker.Core(audio, start_offset, loop, youtube_max_height=youtube_max_height, render_backend=render_backend)
             except worker.MpvError:
                 destroy.assert_called_once_with(1)
                 initialize.assert_not_called()
                 raise
         initialize.assert_called_once_with(1)
         return core, options
+
+    def test_hwdec_selection_follows_worker_mode_and_override(self):
+        cases = [({}, None), ({'ZAPTUX_GL_WORKER': '0', 'ZAPTUX_HWDEC': 'auto'}, None),
+                 ({'ZAPTUX_GL_WORKER': 'true', 'ZAPTUX_HWDEC': 'auto'}, None),
+                 ({'ZAPTUX_GL_WORKER': '1'}, b'auto-copy'),
+                 ({'ZAPTUX_GL_WORKER': '1', 'ZAPTUX_HWDEC': 'no'}, b'no'),
+                 ({'ZAPTUX_GL_WORKER': '1', 'ZAPTUX_HWDEC': 'auto-copy'}, b'auto-copy')]
+        for environment, expected in cases:
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):
+                _, options = self.make_core('null')
+                actual = [value for key, value in options if key == b'hwdec']
+                self.assertEqual(actual, [] if expected is None else [expected])
+                if expected is not None:
+                    self.assertLess(options.index((b'hwdec', expected)), options.index(('initialized', None)))
+
+    def test_explicit_software_forces_hwdec_off_before_initialization(self):
+        for environment in ({}, {'ZAPTUX_GL_WORKER': '1', 'ZAPTUX_HWDEC': 'auto-copy'},
+                            {'ZAPTUX_GL_WORKER': '0', 'ZAPTUX_HWDEC': 'secret-invalid'}):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True), \
+                 self.assertNoLogs('zaptux.mpv_worker', level='WARNING'):
+                _, options = self.make_core('null', render_backend='software')
+                self.assertIn((b'vo', b'libmpv'), options)
+                self.assertEqual([value for key, value in options if key == b'hwdec'], [b'no'])
+                self.assertLess(options.index((b'hwdec', b'no')), options.index(('initialized', None)))
+
+    def test_explicit_software_rejects_failure_to_disable_hwdec(self):
+        with self.assertRaises(worker.MpvError):
+            self.make_core('null', render_backend='software', hwdec_result=-1)
+
+    def test_rejected_hwdec_does_not_abort_core_initialization(self):
+        with patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '1'}, clear=True), self.assertLogs('zaptux.mpv_worker', level='WARNING'):
+            core, options = self.make_core('null', hwdec_result=-1)
+        self.assertEqual(core.handle, 1)
+        self.assertIn(('initialized', None), options)
+
+    def test_invalid_hwdec_override_uses_no_without_echoing_input(self):
+        for override in ('', 'invalid\0value', 'vaapi-copy', 'secret-invalid'):
+            with self.subTest(override=override), \
+                 patch.object(worker.os, 'environ', {'ZAPTUX_GL_WORKER': '1', 'ZAPTUX_HWDEC': override}), \
+                 self.assertLogs('zaptux.mpv_worker', level='WARNING') as captured:
+                core, options = self.make_core('null')
+                self.assertEqual(core.handle, 1)
+                self.assertEqual([value for key, value in options if key == b'hwdec'], [b'no'])
+                self.assertEqual(len(captured.records), 1)
+                self.assertEqual(captured.records[0].getMessage(),
+                                 'mpv worker: invalid hwdec override; using software decoding')
+
+    def test_observer_failure_does_not_abort_playback(self):
+        for result in (-3, None):
+            with self.subTest(result=result):
+                core, _ = self.make_core('null', observe_result=result)
+                self.assertEqual(core.handle, 1)
 
     def test_tls_verification_and_ca_file_before_initialization(self):
         for environment, expected in (({}, None), ({'SSL_CERT_FILE': ''}, None),

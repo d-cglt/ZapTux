@@ -278,21 +278,24 @@ class SetupDialog(QDialog):
         self.aspect_ratio = QComboBox()
         for label, value in (("16:9", "16:9"), ("4:3", "4:3")):
             self.aspect_ratio.addItem(label, value)
-        self.render_resolution = QComboBox()
-        for label, value in (("Auto (each video)", "auto"), ("Auto (until restart)", "auto_session"),
-                             ("720p", "720p"), ("1080p", "1080p"),
-                             ("1440p", "1440p"), ("2160p", "2160p")):
-            self.render_resolution.addItem(label, value)
-        self.render_resolution.setToolTip(
-            "Caps the physical render height while preserving aspect ratio. Auto reduces it when "
-            "measured GUI frame rate stays below 95% of the source rate or 30 fps, whichever is lower. "
-            "Auto (each video) starts fresh for each video; Auto (until restart) keeps the "
-            "adaptive cap across channels and videos until the application restarts. "
-            "Separate from YouTube source quality. Applies after saving."
+        self.render_mode = QComboBox()
+        mode = settings.get("render_mode")
+        known_modes = ("auto", "hardware", "software", "software_low")
+        self._unknown_render_mode = mode is not None and (not isinstance(mode, str) or mode not in known_modes)
+        if mode is None or self._unknown_render_mode:
+            self.render_mode.addItem("Legacy (keep previous resolution)", None)
+        for label, value in (("Auto", "auto"), ("Hardware", "hardware"),
+                             ("Software", "software"), ("Software (low)", "software_low")):
+            self.render_mode.addItem(label, value)
+        self.render_mode.setToolTip(
+            "Rendering mode applies on the next video load. Auto may fall back to software; "
+            "Hardware requires native X11 rendering. Legacy keeps the previous resolution and session-cap behavior."
         )
-        resolution = settings.get("render_resolution", "auto")
-        index = self.render_resolution.findData(resolution) if isinstance(resolution, str) else -1
-        self.render_resolution.setCurrentIndex(max(index, 0))
+        index = self.render_mode.findData(mode) if not self._unknown_render_mode else 0
+        self.render_mode.setCurrentIndex(index)
+        self._render_mode_changed = False
+        self.render_mode.currentIndexChanged.connect(self._mark_render_mode_changed)
+        self.render_mode.activated.connect(self._mark_render_mode_changed)
         self.youtube_max_height = QComboBox()
         self.youtube_max_height.setToolTip("Selects the closest available resolution. Applies on the next video load.")
         for label, value in (("Auto", 0), ("144p", 144), ("240p", 240), ("360p", 360),
@@ -336,7 +339,7 @@ class SetupDialog(QDialog):
             row.addStretch()
             options.addRow(label, row)
         options.addRow("Aspect ratio", self.aspect_ratio)
-        options.addRow("Rendering resolution", self.render_resolution)
+        options.addRow("Rendering", self.render_mode)
         options.addRow("", self.playback_diagnostics)
         options.addRow("YouTube preferred quality", self.youtube_max_height)
         options.addRow("Channel banner (Spacebar)", self.banner_mode)
@@ -834,6 +837,9 @@ class SetupDialog(QDialog):
         self.table.clearSelection()
         self._select_rows(selected)
 
+    def _mark_render_mode_changed(self):
+        self._render_mode_changed = True
+
     def accept(self):
         if self._sheet_error:
             return
@@ -849,10 +855,11 @@ class SetupDialog(QDialog):
                       auto_remove_after=self.auto_remove_after.value(),
                       offline_check_interval_days=self.offline_check_interval_days.value(),
                       aspect_ratio=self.aspect_ratio.currentData(),
-                      render_resolution=self.render_resolution.currentData(),
                       playback_diagnostics=self.playback_diagnostics.isChecked(),
                       youtube_max_height=self.youtube_max_height.currentData(),
                       banner_mode=self.banner_mode.currentData())
+        if not self._unknown_render_mode or self._render_mode_changed:
+            result["render_mode"] = self.render_mode.currentData()
 
         result["separators"] = []
         result["channels"] = sorted(deepcopy(self._channels), key=lambda channel: channel["number"])

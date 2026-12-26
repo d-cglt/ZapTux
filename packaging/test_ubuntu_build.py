@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -79,9 +80,61 @@ class ArtifactCheckTests(unittest.TestCase):
 
     def test_check_failure_and_timeout_are_not_ignored(self):
         for error in (subprocess.CalledProcessError(1, 'artifact'), subprocess.TimeoutExpired('artifact', 150)):
-            with self.subTest(error=error), mock.patch.object(support.subprocess, 'run', side_effect=error):
-                with self.assertRaises(type(error)):
-                    support.check_artifact(Path('/artifact'))
+            with self.subTest(error=error), mock.patch.object(support.subprocess, 'run', side_effect=error), \
+                    self.assertRaises(type(error)):
+                support.check_artifact(Path('/artifact'))
+
+
+class XcbShapePackagingTests(unittest.TestCase):
+    def test_ubuntu_builder_installs_shape_runtime(self):
+        script = (HERE / 'build-ubuntu-2204.sh').read_text()
+        package_line, = (line for line in script.splitlines() if line.startswith('packages=('))
+        self.assertIn('libxcb-shape0', shlex.split(package_line[len('packages=('):-1]))
+
+
+class MpvConfigurationTests(unittest.TestCase):
+    def test_native_x11_egl_dependencies_and_required_features(self):
+        script = (HERE / 'build-ubuntu-2204.sh').read_text()
+        lines = script.splitlines()
+        package_line, = (line for line in lines if line.startswith('packages=('))
+        packages = shlex.split(package_line[len('packages=('):-1])
+        for package in ('libegl-dev', 'libx11-dev', 'libxss-dev', 'libxext-dev',
+                        'libxinerama-dev', 'libxpresent-dev', 'libxrandr-dev'):
+            with self.subTest(package=package):
+                self.assertIn(package, packages)
+        setup_line, = (line for line in lines if line.startswith('meson setup '))
+        args = shlex.split(setup_line.split(' | ', 1)[0])
+        options = [arg for arg in args if arg.startswith('-D')]
+        for name, value in (('gpl', 'true'), ('libmpv', 'true'), ('gl', 'enabled'),
+                            ('plain-gl', 'enabled'), ('x11', 'enabled'),
+                            ('egl', 'enabled'), ('egl-x11', 'enabled')):
+            with self.subTest(feature=name):
+                self.assertEqual([arg for arg in options if arg.startswith(f'-D{name}=')],
+                                 [f'-D{name}={value}'])
+        self.assertIn('set -euo pipefail', lines)
+        self.assertIn(' | tee /out/mpv-configure.log', setup_line)
+
+    def test_meson_setup_failure_is_not_hidden_by_tee(self):
+        script = (HERE / 'build-ubuntu-2204.sh').read_text()
+        setup_line, = (line for line in script.splitlines() if line.startswith('meson setup '))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                ['bash', '-c', 'set -euo pipefail\nmeson() { return 42; }\n'
+                 + setup_line.replace('/out/mpv-configure.log', tmp + '/configure.log')
+                 + '\necho unexpected-success'],
+                env=dict(os.environ, work=tmp), text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 42)
+        self.assertNotIn('unexpected-success', result.stdout)
+
+
+class MpvNoticeWiringTests(unittest.TestCase):
+    def test_ubuntu_builder_uses_the_same_extracted_source_for_notices(self):
+        script = (HERE / 'build-ubuntu-2204.sh').read_text()
+        setup, = (line for line in script.splitlines() if line.startswith('meson setup '))
+        builder, = (line for line in script.splitlines() if line.startswith('python3 /src/packaging/build-appimage.py '))
+        self.assertIn('"$work/mpv-0.36.0"', setup)
+        self.assertIn('--mpv-notice-source "$work/mpv-0.36.0"', builder)
+        self.assertIn('tar -xzf /inputs/mpv-0.36.0.tar.gz -C "$work"', script)
 
 
 class PipIsolationTests(unittest.TestCase):

@@ -1,5 +1,33 @@
 # Candidate source and license review — not clearance
 
+## Ubuntu 0.0.3 GPL-mode candidate — notice gap
+
+The candidate at `build/ubuntu-2204-003-candidate-20261221/` has SHA-256
+`b403847d39f3584a20c8339d80b253e5ee0ecfd49f57fd8b714c4042e4bc2235`.
+Its recorded mpv input is the locally retained
+`build/ubuntu-2204-ejs-inputs-20261219/mpv-0.36.0.tar.gz` (SHA-256
+`29abc44f8ebee013bb2f9fe14d80b30db19b534c679056e4851ceadf5a5e8bf6`).
+The archive contains `Copyright`, `LICENSE.GPL` and `LICENSE.LGPL`; the first
+identifies default mpv as GPL-2-or-later and describes other file licenses and
+possible dependency effects. The candidate's configure log records `gpl=true`.
+The separately retained `mpv-Copyright` is not a full GPL text, and the prior
+payload pathname search did not find these mpv texts. See the candidate's
+`MPV-INSPECTION.md` for scope and binary evidence.
+
+The Ubuntu recipe now directs the builder to copy those three unmodified files
+from the same extracted source tree used for Meson to `usr/share/licenses/mpv/`
+in future images. The existing candidate is not modified, and this recipe change
+has not been built or checked in a resulting artifact. The copy helper was tested
+against the three retained archive members byte-for-byte; the packaging unittest
+suite passed 54 tests. Local hashes demonstrate matching recorded inputs, not
+authenticated origin or complete corresponding
+source. Before any distribution, identify and provide the applicable complete
+corresponding source and notices, including build scripts, configuration,
+patches, dependencies and runtime; assess recipient source delivery, replacement
+or relinking and installation information as applicable with qualified advice.
+The archive and license texts alone are not a source offer or clearance; APT and
+base-image inputs and the broader artifact remain incompletely reviewed.
+
 ## Ubuntu/Fedora local testing build — 2026-12-19
 
 The Ubuntu-baseline local testing artifact has SHA-256 `fab205e8943a225d242fdc90e557b921069f7bb2b9916183ff00a323e24c4ffd`. It passed isolated Ubuntu and Fedora package checks, synthetic EJS solver tests, selected public-stream checks and an offline Ubuntu VM digital-audio test; the exact scope and limitations are in `build/ubuntu-2204-verified-candidate-20261219/RESULTS.md`. This artifact was selected for the private 0.0.2 beta release with further review postponed; these results do not constitute distribution clearance.

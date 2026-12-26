@@ -81,12 +81,12 @@ class ChannelTests(unittest.TestCase):
         legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
         fresh = Settings()
         loaded_legacy = Settings.from_dict(legacy)
-        for field in fresh_defaults:
+        for field, fresh_value in fresh_defaults.items():
             with self.subTest(fresh_field=field):
-                self.assertEqual(getattr(fresh, field), fresh_defaults[field])
+                self.assertEqual(getattr(fresh, field), fresh_value)
             with self.subTest(legacy_field=field):
                 self.assertEqual(getattr(loaded_legacy, field), legacy_defaults[field])
-            for value in (legacy_defaults[field], fresh_defaults[field]):
+            for value in (legacy_defaults[field], fresh_value):
                 with self.subTest(saved_field=field, value=value):
                     loaded = Settings.from_dict(legacy | {field: value})
                     self.assertEqual(getattr(loaded, field), value)
@@ -144,6 +144,29 @@ class ChannelTests(unittest.TestCase):
                     self.assertEqual(json.loads(store.path.read_text())['youtube_max_height'], height)
                     self.assertEqual(store.load(), settings)
 
+    def test_render_mode_migration_and_round_trip(self):
+        legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
+        self.assertEqual(Settings().render_mode, 'auto')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            store = ConfigStore(path)
+            for resolution in ('auto', 'auto_session', '720p', '1080p', '1440p', '2160p'):
+                with self.subTest(legacy_resolution=resolution):
+                    path.write_text(json.dumps(legacy | {'render_resolution': resolution}))
+                    settings = store.load()
+                    self.assertIsNone(settings.render_mode)
+                    self.assertEqual(settings.render_resolution, resolution)
+                    store.save(settings)
+                    self.assertEqual(json.loads(path.read_text())['render_resolution'], resolution)
+                    self.assertIsNone(json.loads(path.read_text())['render_mode'])
+                    self.assertEqual(store.load(), settings)
+            for mode in ('auto', 'hardware', 'software', 'software_low'):
+                with self.subTest(mode=mode):
+                    settings = Settings(render_mode=mode, render_resolution='auto_session')
+                    store.save(settings)
+                    self.assertEqual(json.loads(path.read_text())['render_mode'], mode)
+                    self.assertEqual(store.load(), settings)
+
     def test_render_resolution_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             store = ConfigStore(Path(directory) / 'config.json')
@@ -182,6 +205,7 @@ class ChannelTests(unittest.TestCase):
                  'aspect_ratio': ('16:9', '4:3'), 'borderless_windowed': (False, True),
                  'banner_mode': ('auto', 'always'), 'youtube_max_height': (0, 144, 240, 360, 480, 720, 1080, 1440, 2160),
                  'render_resolution': ('auto', 'auto_session', '720p', '1080p', '1440p', '2160p'),
+                 'render_mode': (None, 'auto', 'hardware', 'software', 'software_low'),
                  'playback_diagnostics': (False, True)}
         invalid = {'startup_window': ('other', None, [], 1),
                    'startup_channel': ('other', None, [], 1),
@@ -192,6 +216,7 @@ class ChannelTests(unittest.TestCase):
                    'banner_mode': ('other', '', None, [], 1, True),
                    'youtube_max_height': (True, False, -1, 1, 360.0, '720', None, [], 2161),
                    'render_resolution': ('', 'Auto', '480p', '720', 720, True, None, [], {}),
+                   'render_mode': ('', 'Auto', 'software-low', 1, True, [], {}),
                    'playback_diagnostics': (0, 1, 'false', None, [], {})}
         for field, values in valid.items():
             for value in values:

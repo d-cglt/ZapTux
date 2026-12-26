@@ -68,12 +68,12 @@ class EjsSolveTests(unittest.TestCase):
         for code, output, error in cases:
             with self.subTest(code=code, output=output, error=error), \
                     patch.object(package_check.subprocess, 'run',
-                                 return_value=subprocess.CompletedProcess([], code, output, error)):
-                with self.assertRaises(RuntimeError):
-                    package_check.check_ejs_solve('/node', 'core', 'lib')
-        with patch.object(package_check.subprocess, 'run', side_effect=subprocess.TimeoutExpired('/node', 15)):
-            with self.assertRaises(subprocess.TimeoutExpired):
+                                 return_value=subprocess.CompletedProcess([], code, output, error)), \
+                    self.assertRaises(RuntimeError):
                 package_check.check_ejs_solve('/node', 'core', 'lib')
+        with patch.object(package_check.subprocess, 'run', side_effect=subprocess.TimeoutExpired('/node', 15)), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            package_check.check_ejs_solve('/node', 'core', 'lib')
 
     def test_isolated_child_ignores_hostile_working_directory(self):
         with tempfile.TemporaryDirectory(prefix='ejs bundle ') as tmp:
@@ -114,11 +114,11 @@ class EjsSolveTests(unittest.TestCase):
             subprocess.run(command, cwd=bad, env=env, check=True, timeout=30)
             vendor = site / 'yt_dlp/extractor/youtube/jsc/_builtin/vendor.py'
             vendor.write_text(f'VERSION="incorrect"\nHASHES={hashes!r}\n')
-            result = subprocess.run(command, cwd=bad, env=env, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(command, cwd=bad, env=env, capture_output=True, text=True, timeout=30, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('version does not match', result.stderr)
             vendor.write_text('VERSION="0.8.0"\nHASHES={"yt.solver.core.min.js": "incorrect"}\n')
-            result = subprocess.run(command, cwd=bad, env=env, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(command, cwd=bad, env=env, capture_output=True, text=True, timeout=30, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('script does not match', result.stderr)
 
@@ -155,9 +155,8 @@ class YtDlpProviderTests(unittest.TestCase):
         for result in cases:
             with self.subTest(result=result), patch.object(package_check.subprocess, 'run',
                     side_effect=result if isinstance(result, Exception) else None,
-                    return_value=result):
-                with self.assertRaises((RuntimeError, subprocess.TimeoutExpired)):
-                    package_check.check_yt_dlp_provider()
+                    return_value=result), self.assertRaises((RuntimeError, subprocess.TimeoutExpired)):
+                package_check.check_yt_dlp_provider()
 
 
 class YtDlpRuntimeTests(unittest.TestCase):
@@ -173,9 +172,9 @@ class YtDlpRuntimeTests(unittest.TestCase):
         for stderr in ('file:// URLs are disabled', good.stderr.replace('node-', 'deno-'),
                        good.stderr.replace('yt_dlp_ejs-0.8.0', 'missing')):
             with self.subTest(stderr=stderr), patch.object(package_check.subprocess, 'run',
-                    return_value=subprocess.CompletedProcess([], 1, '', stderr)):
-                with self.assertRaisesRegex(RuntimeError, 'EJS/Node'):
-                    package_check.check_yt_dlp_runtime()
+                    return_value=subprocess.CompletedProcess([], 1, '', stderr)), \
+                    self.assertRaisesRegex(RuntimeError, 'EJS/Node'):
+                package_check.check_yt_dlp_runtime()
 
 
 class PythonImportTests(unittest.TestCase):

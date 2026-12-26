@@ -57,6 +57,35 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
+class MpvNoticeTests(unittest.TestCase):
+    def test_copies_exact_source_bytes_to_attributed_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            contents = {'Copyright': b'authors\n', 'LICENSE.GPL': b'gpl\n',
+                        'LICENSE.LGPL': b'lgpl\n'}
+            for name, data in contents.items():
+                (source / name).write_bytes(data)
+            builder.copy_mpv_notices(source, root / 'share')
+            target = root / 'share/licenses/mpv'
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, contents)
+
+    def test_missing_or_empty_notice_fails_before_copy(self):
+        for bad in ('Copyright', 'LICENSE.GPL', 'LICENSE.LGPL'):
+            for empty in (False, True):
+                with self.subTest(bad=bad, empty=empty), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    source = root / 'source'
+                    source.mkdir()
+                    for name in ('Copyright', 'LICENSE.GPL', 'LICENSE.LGPL'):
+                        if name != bad or empty:
+                            (source / name).write_bytes(b'' if name == bad else b'notice')
+                    with self.assertRaisesRegex(ValueError, 'mpv notice missing or empty'):
+                        builder.copy_mpv_notices(source, root / 'share')
+                    self.assertFalse((root / 'share/licenses/mpv').exists())
+
+
 class StagedValidationTests(unittest.TestCase):
     def test_staged_check_uses_bundled_interpreter_and_clean_environment(self):
         app = Path('/tmp/staged app')
@@ -80,9 +109,9 @@ class StagedValidationTests(unittest.TestCase):
                 output = root / 'candidate.AppImage'
                 image = root / 'payload.squashfs'
                 with mock.patch.object(builder, 'check_staged_ytdlp', side_effect=failure), \
-                        mock.patch.object(builder, 'run') as run:
-                    with self.assertRaises(type(failure)):
-                        builder.publish_appimage(root / 'AppDir', image, output, root / 'runtime', 'mksquashfs')
+                        mock.patch.object(builder, 'run') as run, \
+                        self.assertRaises(type(failure)):
+                    builder.publish_appimage(root / 'AppDir', image, output, root / 'runtime', 'mksquashfs')
                 run.assert_not_called()
                 self.assertFalse(image.exists())
                 self.assertFalse(output.exists())
@@ -371,6 +400,32 @@ class StagedMpvTests(unittest.TestCase):
             versioned.touch()
             lib.symlink_to(versioned.name)
             self.assertEqual(builder.staged_mpv(prefix), {'mpv': cli, 'libmpv.so.2': lib})
+
+
+class DynamicXcbShapeTests(unittest.TestCase):
+    def test_seed_requires_x86_64_library_and_copies_soname_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / 'lib'
+            lib.mkdir()
+            source = root / 'shape.so.0.0.0'
+            link = root / 'shape.so.0'
+            link.symlink_to(source.name)
+            cache = f'\tlibxcb-shape.so.0 (libc6,x86-64) => {link}\n'
+            with self.assertRaisesRegex(RuntimeError, 'libxcb-shape.so.0 x86-64'):
+                builder.seed_xcb_shape(lib, cache)
+            source.write_bytes(b'xcb shape')
+            with self.assertRaisesRegex(RuntimeError, 'libxcb-shape.so.0 x86-64'):
+                builder.seed_xcb_shape(lib, cache.replace('x86-64', 'x86'))
+            target = builder.seed_xcb_shape(lib, cache)
+            self.assertEqual(target, lib / 'libxcb-shape.so.0')
+            self.assertFalse(target.is_symlink())
+            self.assertEqual(target.read_bytes(), b'xcb shape')
+
+    def test_main_seeds_before_dependency_scan(self):
+        source = Path(builder.__file__).read_text()
+        self.assertLess(source.index('seed_xcb_shape(lib, loader_cache)', source.index('def main():')),
+                        source.index("candidates = [p for p in (app / 'usr').rglob"))
 
 
 class DynamicSDLTests(unittest.TestCase):

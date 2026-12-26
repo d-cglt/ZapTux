@@ -5,7 +5,9 @@ worker, resolver, network, or wall-clock wait is involved.  Each round gets a
 fresh pair of Players and timeout is assumed to apply to candidate startup,
 not to the entire five-round operation.
 """
+import json
 import os
+import socket
 import unittest
 from types import SimpleNamespace
 from typing import ClassVar, cast
@@ -16,6 +18,9 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 from mpv_handoff import video
+
+
+REAL_PLAYER = video.Player
 
 
 class FakePlayer:
@@ -131,6 +136,115 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.assertIs(self.widget.current, winner)
         self.assertEqual(self.widget.status[0], 'loaded')
 
+    def test_exited_candidate_drains_bounded_batches_before_failure(self):
+        players = self.start()
+        player = players['direct']
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(parent.close)
+        self.addCleanup(child.close)
+        parent.setblocking(False)
+        player.socket = parent
+        player.events = lambda: REAL_PLAYER.events(player)
+        player.exited = lambda: True
+        for _ in range(128):
+            child.send(json.dumps({'kind': 'volume_ack', 'volume': '100'}).encode())
+        child.send(json.dumps({'kind': 'error', 'detail': 'candidate terminal'}).encode())
+        self.tick()
+        self.assertIn('direct', self.widget.race_players)
+        self.tick()
+        self.assertIn('direct', self.widget.race_players)
+        self.tick()
+        self.assertNotIn('direct', self.widget.race_players)
+        self.assertEqual(self.widget.race_failure, ('error', 'candidate terminal', 'worker_error'))
+
+    def test_full_batch_does_not_win_before_later_error(self):
+        players = self.start()
+        player = players['direct']
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(parent.close)
+        self.addCleanup(child.close)
+        parent.setblocking(False)
+        player.socket = parent
+        player.events = lambda: REAL_PLAYER.events(player)
+        for event in ([{'kind': 'loaded', 'mute': 'yes'}, {'kind': 'frame'}]
+                      + [{'kind': 'volume_ack', 'volume': '100'}] * 62
+                      + [{'kind': 'error', 'detail': 'later failure'}]):
+            child.send(json.dumps(event).encode())
+        self.tick()
+        self.assertIn('direct', self.widget.race_players)
+        self.assertFalse(players['streamlink'].retiring)
+        self.assertIsNone(self.widget.pending)
+        self.tick()
+        self.assertEqual(self.widget.race_failure, ('error', 'later failure', 'worker_error'))
+        self.assertFalse(players['streamlink'].retiring)
+
+    def test_full_batch_readiness_wins_after_empty_drain(self):
+        player = self.start()['direct']
+        player.queue = ([{'kind': 'loaded', 'mute': 'yes'}, {'kind': 'frame'}]
+                        + [{'kind': 'volume_ack', 'volume': '100'}] * 62)
+        self.tick()
+        self.assertIn('direct', self.widget.race_players)
+        self.tick()
+        self.assertIs(self.widget.pending, player)
+
+    def test_candidate_exit_races_with_empty_read(self):
+        player = self.start()['direct']
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(parent.close)
+        self.addCleanup(child.close)
+        parent.setblocking(False)
+        player.socket = parent
+        exited = [False]
+        player.exited = lambda: exited[0]
+        def events():
+            yield from REAL_PLAYER.events(player)
+            child.send(json.dumps({'kind': 'error', 'detail': 'raced candidate'}).encode())
+            exited[0] = True
+            player.events = lambda: REAL_PLAYER.events(player)
+        player.events = events
+        self.tick()
+        self.assertIn('direct', self.widget.race_players)
+        self.tick()
+        self.assertEqual(self.widget.race_failure, ('error', 'raced candidate', 'worker_error'))
+
+    def test_normal_loaded_logs_allowlisted_backend_and_player_identity(self):
+        secret = 'https://user:password@example.invalid/?token=secret'
+        self.widget.load_file(secret)
+        self.tick()
+        player = FakePlayer.instances[-1]
+        for field, expected in (({'backend': 'x11-egl'}, 'x11-egl'),
+                                ({'backend': 'software'}, 'software'),
+                                ({}, 'unknown'), ({'backend': None}, 'unknown'),
+                                ({'backend': [secret]}, 'unknown'),
+                                ({'backend': secret}, 'unknown')):
+            with self.subTest(field=field):
+                player.emit('loaded', mute='yes', volume=100, **field)
+                with self.assertLogs('zaptux.audio', level='INFO') as captured:
+                    self.tick()
+                record = next(r for r in captured.records if hasattr(r, 'renderer_backend'))
+                self.assertEqual(record.__dict__['renderer_backend'], expected)
+                self.assertEqual(record.__dict__['worker_pid'], player.process.pid)
+                self.assertEqual(record.__dict__['role'], 'pending')
+                self.assertEqual(record.__dict__['generation'], self.widget.generation)
+                self.assertNotIn(secret, repr([r.__dict__ for r in captured.records]))
+
+    def test_race_loaded_logs_backend_for_each_candidate(self):
+        players = self.start()
+        players['direct'].emit('loaded', mute='yes', backend='x11-egl')
+        players['streamlink'].emit('loaded', mute='yes', backend='software')
+        with self.assertLogs('zaptux.audio', level='INFO') as captured:
+            self.tick()
+        records = [r for r in captured.records if hasattr(r, 'renderer_backend')]
+        self.assertEqual(len(records), 2)
+        for record in records:
+            values = record.__dict__
+            self.assertEqual(values['role'], 'candidate')
+            self.assertEqual(values['worker_pid'], players[values['transport']].process.pid)
+            self.assertEqual(values['generation'], self.widget.generation)
+            self.assertEqual(values['renderer_backend'],
+                             'x11-egl' if values['transport'] == 'direct' else 'software')
+        self.assertNotIn('https://example.invalid/live', repr([r.__dict__ for r in captured.records]))
+
     def test_metrics_ignore_race_candidate_until_current(self):
         self.widget.set_render_metrics_enabled(True)
         candidates = self.start()
@@ -178,17 +292,23 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.tick()
         request = self.widget._source_expected
         self.assertIsNotNone(request)
-        loser.emit('render_stats', request=request, source_fps=99)
-        winner.emit('render_stats', request=request, source_fps=25)
+        loser.emit('render_stats', request=request, source_fps=99, hwdec_current='cuda')
+        winner.emit('render_stats', request=request, source_fps=25, hwdec_current='no')
         self.tick()
-        self.assertEqual(self.widget.sample_render_metrics()['source_fps'], 25)
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['source_fps'], 25)
+        self.assertEqual(sample['hwdec_current'], 'no')
         self.widget.current = None
-        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
-        self.widget.current = winner
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertIsNone(sample['hwdec_current'])
+        self.widget.current = cast(video.Player, winner)
         self.tick()
-        winner.emit('render_stats', request=request, source_fps=99)
+        winner.emit('render_stats', request=request, source_fps=99, hwdec_current='cuda')
         self.tick()
-        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertIsNone(sample['hwdec_current'])
 
     def test_each_transport_can_win_only_after_loaded_and_frame(self):
         for name in ('direct', 'streamlink'):

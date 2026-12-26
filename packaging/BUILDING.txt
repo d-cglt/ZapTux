@@ -30,6 +30,24 @@ for diagnosis but fails the build. Successful checks do not constitute release
 clearance. The current recipe and online behavior have not been verified by the
 older candidate tests below.
 
+For the 0.0.3 native X11 rendering path, this recipe configures mpv 0.36.0
+in GPL mode (-Dgpl=true) and requires its X11, EGL and X11 EGL features;
+Meson configuration fails if their required development dependencies are absent.
+This changes the mpv licensing profile from the earlier LGPL-mode recipe. GPL
+mode approval is not distribution clearance: review the complete resulting
+artifact, its dependencies, corresponding source, build configuration, licenses
+and notices, and satisfy applicable obligations before distribution. The recipe
+was rebuilt with these settings in a separate candidate: the package check passed,
+but the first isolated native graphical test timed out, with Mesa driver-loading
+errors under investigation (see ROADMAP.md). Current Ubuntu builds pass the same
+extracted mpv source used by Meson to --mpv-notice-source; the builder copies its
+Copyright, LICENSE.GPL and LICENSE.LGPL verbatim to usr/share/licenses/mpv/.
+The earlier candidate predates this change; the newer graphics-fix candidate includes
+the texts. These files
+are not complete source or a source offer. Enabled features do not prove runtime
+driver availability, native presentation, hardware decoding, or native Wayland
+support. Existing output naming remains unchanged.
+
 An older Ubuntu-baseline experiment, SHA-256
 f92a9e9ee5b58bae86fdc4bbe18936e8bbb8033bf34a3246ee79434245d41e2d, passed
 Ubuntu and Fedora container package checks and private-Xvfb Ubuntu local playback
@@ -43,8 +61,10 @@ Host-derived builder
 
 This builder is not distribution-independent. Build on a trusted Linux x86_64
 host with Python 3, PySide6, shiboken6, yt_dlp, yt_dlp_ejs 0.8.0, libmpv.so.2,
-mpv, ffprobe, node, qtpaths6, ldconfig, ldd,
-and mksquashfs (zstd support). On Fedora, if the selected SDL2 compatibility
+mpv, ffprobe, node, qtpaths6, ldconfig, ldd, x86-64 libxcb-shape.so.0,
+and mksquashfs (zstd support). The builder explicitly bundles libxcb-shape for
+native X11 clipping; the loader also tries the bundled SONAME when host library
+discovery is unavailable. On Fedora, if the selected SDL2 compatibility
 library loads SDL3, the SDL3 x86_64 RPM and its installed license file are also
 required. The Python running the script supplies Python,
 PySide6, shiboken6, yt_dlp and yt_dlp_ejs. The host supplies the other tools and Qt
@@ -101,7 +121,12 @@ option is not a license check or a guarantee about dynamically loaded libraries.
 local staging prefix. It requires --ffmpeg-prefix and therefore a new output
 path; the AppImage must not mix a staged libmpv with the system mpv executable.
 See SOURCE-REVIEW.md for the LGPL-mode trial's build flags and checks. The option
-selects files, not a particular license or a verified build.
+selects files, not a particular license or a verified build. The optional
+--mpv-notice-source copies Copyright, LICENSE.GPL and LICENSE.LGPL from the
+specified source directory into usr/share/licenses/mpv/; all three must be
+nonempty. The caller must establish that source matches both selected binaries
+and their build configuration. This option is not set automatically for other
+host or staged builds, and does not resolve their notice or source obligations.
 
 Normal AppImage execution requires a
 working FUSE configuration; --appimage-extract-and-run avoids that requirement

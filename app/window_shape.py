@@ -1,6 +1,6 @@
 """Rounded borderless window geometry and antialiased composition."""
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap, QRegion
 from PySide6.QtWidgets import QGraphicsEffect
 
@@ -53,6 +53,23 @@ class RoundedWindowEffect(QGraphicsEffect):
         painter.setWorldTransform(painter.worldTransform().inverted()[0], True)
         painter.drawPixmap(offset, result)
         painter.restore()
+
+
+def native_video_region(area, video, dpr):
+    """Binary rounded area intersected with the video host, in physical pixels.
+
+    X11 bounding shapes cannot reproduce the antialiased edge of the Qt effect.
+    Build the curve at device resolution rather than scaling a logical region.
+    """
+    width, height = area.width(), area.height()
+    offset = video.mapTo(area, QPoint(0, 0))
+    radius = min(BANNER_RADIUS + banner_margin(width, height), width / 2, height / 2)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(-offset.x() * dpr, -offset.y() * dpr,
+                               width * dpr, height * dpr), radius * dpr, radius * dpr)
+    region = QRegion(path.toFillPolygon().toPolygon())
+    return region.intersected(QRegion(QRect(0, 0, round(video.width() * dpr),
+                                            round(video.height() * dpr))))
 
 
 def rounded_window_region(width, height):

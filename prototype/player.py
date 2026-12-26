@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 
+from gl_info import current_gl_info
 from mpv_binding import Mpv
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
@@ -20,12 +21,14 @@ class VideoWidget(QOpenGLWidget):
     failed = Signal(str)
     terminated = Signal()
     lifecycle = Signal(object)  # dict: generation, state, and optional details
+    gl_info_changed = Signal(object)  # point-in-time context diagnostics
 
     def __init__(self, filename, parent=None):
         super().__init__(parent)
         self.mpv = Mpv()
         self._closed = False
         self._gl_context = None
+        self.gl_info = None  # latest context snapshot, or None without a context
         self._filename = filename
         self._generation = 0
         self._pending = None
@@ -48,6 +51,13 @@ class VideoWidget(QOpenGLWidget):
             self._gl_context = self.context()
             context = self._gl_context
             context.aboutToBeDestroyed.connect(self.cleanup_gl, Qt.ConnectionType.DirectConnection)
+            try:
+                self.gl_info = current_gl_info()
+            except Exception:
+                logger.exception("OpenGL diagnostics unavailable")
+                self.gl_info = {"platform": None, "vendor": None, "renderer": None,
+                                "version": None, "classification": "unknown"}
+            self.gl_info_changed.emit(self.gl_info.copy())
 
             def resolve(_ctx, name):
                 address = context.getProcAddress(name)
@@ -204,6 +214,7 @@ class VideoWidget(QOpenGLWidget):
             except (RuntimeError, TypeError):
                 pass
             self._gl_context = None
+        self.gl_info = None
 
     def shutdown(self):
         """Release GL resources, then terminate the core asynchronously."""
@@ -286,6 +297,7 @@ def main():
         return 1
     try:
         window = PlayerWindow(os.path.abspath(sys.argv[1]))
+        window.video.gl_info_changed.connect(lambda info: print(f"OpenGL context: {info}", file=sys.stderr))
         window.video.terminated.connect(lambda: app.exit(window._exit_code), Qt.ConnectionType.QueuedConnection)
         window.show()
         return app.exec()

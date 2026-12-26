@@ -26,7 +26,7 @@ cp /src/packaging/ubuntu-2204-inputs.sha256 /out/input-sha256.txt
 # cannot otherwise guarantee their targets are covered.
 python3 -I /src/packaging/ubuntu-build-support.py manifest /src > /out/source-sha256.txt
 apt-get update -qq
-packages=(build-essential python3-pip ninja-build pkg-config curl xz-utils squashfs-tools ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libass-dev libpulse-dev libasound2-dev libgl-dev libegl1 liblua5.2-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0)
+packages=(build-essential python3-pip ninja-build pkg-config curl xz-utils squashfs-tools ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libass-dev libpulse-dev libasound2-dev libgl-dev libegl1 libegl-dev libx11-dev libxss-dev libxext-dev libxinerama-dev libxpresent-dev libxrandr-dev liblua5.2-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0)
 mkdir /out/apt-archives "$work/wheels" "$work/app-python" "$work/streamlink" "$work/meson"
 apt-get install --download-only -y --no-install-recommends "${packages[@]}" > /out/apt-download.log 2>&1
 # Container images commonly delete the archive cache after dpkg runs.
@@ -59,7 +59,7 @@ install -m 755 "$work/node-v22.15.0-linux-x64/bin/node" /usr/local/bin/node
 cp "$work/node-v22.15.0-linux-x64/LICENSE" /out/node-LICENSE
 tar -xzf /inputs/mpv-0.36.0.tar.gz -C "$work"
 meson() { PYTHONPATH="$work/meson" python3 -s -m mesonbuild.mesonmain "$@"; }
-meson setup "$work/mpv-build" "$work/mpv-0.36.0" --prefix=/usr/local --libdir=lib -Dgpl=false -Dlibmpv=true -Dlua=lua52 -Djavascript=disabled -Dmanpage-build=disabled -Dgl=enabled -Dplain-gl=enabled -Dpulse=enabled -Dalsa=enabled | tee /out/mpv-configure.log
+meson setup "$work/mpv-build" "$work/mpv-0.36.0" --prefix=/usr/local --libdir=lib -Dgpl=true -Dlibmpv=true -Dlua=lua52 -Djavascript=disabled -Dmanpage-build=disabled -Dgl=enabled -Dplain-gl=enabled -Dx11=enabled -Degl=enabled -Degl-x11=enabled -Dpulse=enabled -Dalsa=enabled | tee /out/mpv-configure.log
 meson compile -C "$work/mpv-build" -j 4
 meson install -C "$work/mpv-build"
 ldconfig
@@ -73,7 +73,7 @@ EOF
 chmod 755 /usr/local/bin/qtpaths6
 export PYTHONPATH="$work/app-python"
 export LD_LIBRARY_PATH="$work/app-python/PySide6/Qt/lib:/usr/local/lib"
-python3 /src/packaging/build-appimage.py --runtime /inputs/runtime-x86_64 --streamlink-site "$work/streamlink" --output /out/ZapTux-ubuntu2204-x86_64.AppImage
+python3 /src/packaging/build-appimage.py --runtime /inputs/runtime-x86_64 --streamlink-site "$work/streamlink" --mpv-notice-source "$work/mpv-0.36.0" --output /out/ZapTux-ubuntu2204-x86_64.AppImage
 sha256sum /out/ZapTux-ubuntu2204-x86_64.AppImage > /out/artifact-sha256.txt
 # A failed or timed-out check leaves the artifact for diagnosis but fails the build.
 python3 -I /src/packaging/ubuntu-build-support.py check /out/ZapTux-ubuntu2204-x86_64.AppImage 2>&1 | tee /out/package-check.log

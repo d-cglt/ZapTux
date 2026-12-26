@@ -15,7 +15,7 @@ from channels import Channel, Settings
 class BorderlessDragTests(app_test_support.AppTestCase):
     def setUp(self):
         super().setUp()
-        self.store.save(Settings(fullscreen=False, borderless_windowed=True,
+        self.store.save(Settings(fullscreen=False, borderless_windowed=True, render_mode='software',
                                  channels=(Channel(1, 'One', 'file', '/one'),)))
         self.win = self.window()
         self.win.show_initial()
@@ -94,12 +94,14 @@ class BorderlessDragTests(app_test_support.AppTestCase):
             self.assertIsNone(self.win.borderless_custom_move)
 
     def test_xcb_borderless_move_cancels_on_style_change(self):
-        with patch('main.QApplication.platformName', return_value='xcb'):
+        with patch('main.QApplication.platformName', return_value='xcb'), \
+                patch('app.native_overlay.NativeOverlay') as overlay:
             self.assertTrue(self.drag(self.win.video, QPoint(100, 100)))
             self.assertIsNotNone(self.win.borderless_custom_move)
             self.win.settings = replace(self.win.settings, borderless_windowed=False)
             self.win.apply_live_options()
             self.assertIsNone(self.win.borderless_custom_move)
+            overlay.assert_not_called()
 
     def test_move_threshold_release_and_double_click(self):
         point = QPoint(self.win.width() // 2, self.win.height() // 2)
@@ -233,7 +235,8 @@ class BorderlessDragTests(app_test_support.AppTestCase):
                 self.handle.startSystemResize.assert_not_called()
 
     def test_xcb_resize_cancels_when_style_changes(self):
-        with patch('main.QApplication.platformName', return_value='xcb'):
+        with patch('main.QApplication.platformName', return_value='xcb'), \
+                patch('app.native_overlay.NativeOverlay') as overlay:
             self.assertTrue(self.drag(self.win.video, QPoint(12, 12)))
             self.assertIsNotNone(self.win.borderless_custom_resize)
             self.win.settings = replace(self.win.settings, borderless_windowed=False)
@@ -243,6 +246,7 @@ class BorderlessDragTests(app_test_support.AppTestCase):
             self.mouse(self.win.video, QEvent.Type.MouseMove, QPoint(200, 200),
                        buttons=Qt.MouseButton.LeftButton)
             self.assertEqual(self.win.geometry(), geometry)
+            overlay.assert_not_called()
 
     def test_resize_crossing_opposite_edges_keeps_original_anchor(self):
         self.win.setGeometry(120, 100, 800, 450)

@@ -4,8 +4,10 @@ import functools
 import hashlib
 import http.server
 import json
+import mmap
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,10 +18,267 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from frame_config import FRAME_STORAGE
-from PySide6.QtGui import QImage
+from frame_config import FRAME_HEADER, FRAME_STORAGE
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 from video import Player, VideoWidget
+
+
+class PlayerFrameTests(unittest.TestCase):
+    def setUp(self):
+        self.file = tempfile.TemporaryFile()
+        self.file.truncate(4096)
+        self.memory = mmap.mmap(self.file.fileno(), 4096)
+        self.player = Player.__new__(Player)
+        self.player.file = self.file
+        self.player.memory = self.memory
+        self.player.width, self.player.height = 1, 1
+        self.player.image = None
+        self.addCleanup(self.file.close)
+        self.addCleanup(self.memory.close)
+
+    def publish(self, width, height, values):
+        self.memory[:FRAME_HEADER] = struct.pack('=II', width, height)
+        self.memory[FRAME_HEADER:FRAME_HEADER + len(values) * 4] = b''.join(
+            value.to_bytes(4, sys.byteorder) for value in values)
+
+    def test_odd_width_colors_padding_and_snapshot_after_unlock(self):
+        colors = [0x123456, 0xff0011, 0x00ee20, 0x0000ff, 0xabcdef, 0xffffff]
+        for width, height in ((3, 2), (1, 2), (5, 1)):
+            with self.subTest(width=width, height=height):
+                values = [color | (padding << 24) for color, padding in
+                          zip(colors[:width * height], (0, 1, 127, 128, 254, 255))]
+                self.publish(width, height, values)
+                original_flock = fcntl.flock
+                def unlock_and_mutate(fd, operation):
+                    original_flock(fd, operation)
+                    if operation == fcntl.LOCK_UN:
+                        self.memory[FRAME_HEADER:FRAME_HEADER + len(values) * 4] = bytes(len(values) * 4)
+                with patch('video.fcntl.flock', side_effect=unlock_and_mutate):
+                    image = self.player.frame()
+                self.assertIsNotNone(image)
+                self.assertEqual(image.format(), QImage.Format.Format_RGB32)
+                self.assertEqual((image.width(), image.height()), (width, height))
+                for i, value in enumerate(values):
+                    self.assertEqual(image.pixel(i % width, i // width), 0xff000000 | (value & 0xffffff))
+                target = QImage(width, height, QImage.Format.Format_ARGB32)
+                target.fill(QColor('magenta'))
+                painter = QPainter(target)
+                painter.drawImage(0, 0, image)
+                painter.end()
+                for i, value in enumerate(values):
+                    self.assertEqual(target.pixel(i % width, i // width), 0xff000000 | (value & 0xffffff))
+
+    def test_lock_contention_empty_header_and_resize(self):
+        self.publish(3, 1, [0x00112233, 0x80445566, 0xff778899])
+        first = self.player.frame()
+        lock_fd = os.open(f'/proc/self/fd/{self.file.fileno()}', os.O_RDWR)
+        self.addCleanup(os.close, lock_fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            self.publish(1, 2, [0x00abcdef, 0xff123456])
+            self.assertIsNone(self.player.frame())
+            self.assertIs(self.player.image, first)
+            self.assertEqual((self.player.width, self.player.height), (3, 1))
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        resized = self.player.frame()
+        self.assertEqual((self.player.width, self.player.height), (1, 2))
+        self.assertEqual([resized.pixel(0, y) for y in range(2)], [0xffabcdef, 0xff123456])
+        self.assertEqual(first.pixel(0, 0), 0xff112233)
+        self.publish(0, 0, [])
+        self.assertIsNone(self.player.frame())
+        self.assertIs(self.player.image, resized)
+        self.assertEqual((self.player.width, self.player.height), (1, 2))
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+
+class ExitedEventDrainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.widget = VideoWidget(audio='null', frame_size=(2, 2))
+        self.widget.timer.stop()
+        self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.parent.setblocking(False)
+        self.addCleanup(self.parent.close)
+        self.addCleanup(self.child.close)
+        self.player = MagicMock()
+        self.player.socket = self.parent
+        self.player.events.side_effect = lambda: Player.events(self.player)
+        self.player.exited.return_value = True
+        self.player.retiring = self.player.loaded = self.player.has_frame = False
+        self.player.frame_pending = self.player.dynamic = False
+        self.player.image = None
+        self.player.volume_sent = 100
+        self.player.process.pid = 1234
+        self.player.retire.side_effect = lambda: setattr(self.player, 'retiring', True)
+        self.player.reap.return_value = False
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        self.widget.shutdown()
+        self.widget.deleteLater()
+
+    def send(self, kind, **values):
+        self.child.send(json.dumps(dict(kind=kind, **values)).encode())
+
+    def test_terminal_error_after_multiple_bounded_batches(self):
+        for role in ('current', 'pending'):
+            with self.subTest(role=role):
+                self.player.retiring = False
+                setattr(self.widget, role, self.player)
+                if role == 'pending':
+                    self.widget.phase = 'loading'
+                    self.widget.deadline = time.monotonic() + 60
+                for _ in range(128):
+                    self.send('volume_ack', volume='100')
+                self.send('error', detail='terminal failure')
+                self.widget._tick()
+                self.assertIs(getattr(self.widget, role), self.player)
+                self.widget._tick()
+                self.assertIs(getattr(self.widget, role), self.player)
+                self.widget._tick()
+                self.assertIsNone(getattr(self.widget, role))
+                self.assertEqual(self.widget.status, ('error', 'terminal failure'))
+                self.widget.retired.clear()
+                self.widget.phase = None
+
+    def test_real_process_exit_preserves_queued_terminal_error(self):
+        code = ("import json, socket, sys; "
+                "s = socket.socket(fileno=int(sys.argv[1])); "
+                "[s.send(json.dumps({'kind': 'volume_ack', 'volume': '100'}).encode()) for _ in range(128)]; "
+                "s.send(json.dumps({'kind': 'error', 'detail': 'process terminal'}).encode()); s.close()")
+        process = subprocess.Popen([sys.executable, '-c', code, str(self.child.fileno())],
+                                   pass_fds=(self.child.fileno(),))
+        self.addCleanup(process.wait, timeout=2)
+        self.player.process = process
+        self.player._ownership_lost = False
+        self.player.exited.side_effect = lambda: Player.exited(self.player)
+        deadline = time.monotonic() + 3
+        while not self.player.exited() and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(self.player.exited(), 'child did not exit')
+        self.widget.current = self.player
+        self.widget._tick()
+        self.widget._tick()
+        self.assertIs(self.widget.current, self.player)
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'process terminal'))
+
+    def test_exited_pending_mute_ack_does_not_promote_player(self):
+        self.widget.pending = self.player
+        self.widget.phase = 'unmuting'
+        self.widget.deadline = time.monotonic() + 60
+        self.widget.handoff_mute_request = 7
+        self.send('mute_ack', request=7, mute='no')
+        for _ in range(64):
+            self.send('volume_ack', volume='100')
+        self.send('error', detail='terminal after ack')
+        self.widget._tick()
+        self.assertIs(self.widget.pending, self.player)
+        self.assertIsNone(self.widget.current)
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'terminal after ack'))
+
+    def test_live_pending_full_batch_defers_handoff_until_later_error(self):
+        self.player.exited.return_value = False
+        self.widget.pending = self.player
+        self.widget.phase = 'loading'
+        self.widget.deadline = time.monotonic() + 60
+        self.player.frame.return_value = QImage(2, 2, QImage.Format.Format_RGB32)
+        self.send('loaded', mute='yes')
+        self.send('frame')
+        for _ in range(62):
+            self.send('volume_ack', volume='100')
+        self.send('error', detail='later failure')
+        self.widget._tick()
+        self.assertEqual(self.widget.phase, 'loading')
+        self.player.send.assert_not_called()
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'later failure'))
+
+    def test_live_pending_full_batch_resumes_readiness_after_empty_drain(self):
+        self.player.exited.return_value = False
+        self.widget.pending = self.player
+        self.widget.phase = 'loading'
+        self.widget.deadline = time.monotonic() + 60
+        self.player.frame.return_value = QImage(2, 2, QImage.Format.Format_RGB32)
+        self.send('loaded', mute='yes')
+        self.send('frame')
+        for _ in range(62):
+            self.send('volume_ack', volume='100')
+        self.widget._tick()
+        self.assertEqual(self.widget.phase, 'loading')
+        self.widget._tick()
+        self.assertEqual(self.widget.phase, 'unmuting')
+        self.player.send.assert_called_once()
+
+    def test_live_pending_full_batch_defers_mute_ack_without_losing_it(self):
+        self.player.exited.return_value = False
+        self.widget.pending = self.player
+        self.widget.phase = 'unmuting'
+        self.widget.deadline = time.monotonic() + 60
+        self.widget.handoff_mute_request = 7
+        self.send('mute_ack', request=7, mute='no')
+        for _ in range(63):
+            self.send('volume_ack', volume='100')
+        self.widget._tick()
+        self.assertIs(self.widget.pending, self.player)
+        self.assertIsNone(self.widget.current)
+        self.widget._tick()
+        self.assertIs(self.widget.current, self.player)
+
+    def test_live_pending_full_batch_mute_ack_then_error_does_not_promote(self):
+        self.player.exited.return_value = False
+        self.widget.pending = self.player
+        self.widget.phase = 'unmuting'
+        self.widget.deadline = time.monotonic() + 60
+        self.widget.handoff_mute_request = 7
+        self.send('mute_ack', request=7, mute='no')
+        for _ in range(63):
+            self.send('volume_ack', volume='100')
+        self.send('error', detail='later failure')
+        self.widget._tick()
+        self.assertIs(self.widget.pending, self.player)
+        self.assertIsNone(self.widget.current)
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'later failure'))
+
+    def test_exit_between_empty_read_and_exit_check(self):
+        self.widget.current = self.player
+        self.player.exited.side_effect = [False, True, True]
+        def events():
+            yield from Player.events(self.player)
+            self.send('error', detail='raced failure')
+            self.player.events.side_effect = lambda: Player.events(self.player)
+        self.player.events.side_effect = events
+        self.widget._tick()
+        self.assertIs(self.widget.current, self.player)
+        self.widget._tick()
+        self.assertIsNone(self.widget.current)
+        self.assertEqual(self.widget.status, ('error', 'raced failure'))
+
+    def test_exit_without_terminal_event_and_shutdown_during_backlog(self):
+        self.widget.current = self.player
+        for _ in range(65):
+            self.send('volume_ack', volume='100')
+        self.widget._tick()
+        self.assertIs(self.widget.current, self.player)
+        self.widget._tick()
+        self.assertEqual(self.widget.status, ('error', 'player exited'))
+        self.widget.retired.clear()
+        self.player.retiring = False
+        self.widget.current = self.player
+        for _ in range(65):
+            self.send('volume_ack', volume='100')
+        self.widget._tick()
+        self.widget.shutdown()
+        self.assertIsNone(self.widget.current)
+        self.assertTrue(self.player.retiring)
 
 
 class AdaptiveRenderTests(unittest.TestCase):
@@ -41,6 +300,7 @@ class AdaptiveRenderTests(unittest.TestCase):
         self.widget._update_dynamic_size()
         self.player = MagicMock()
         self.player.loaded = True
+        self.player.buffering = False
         self.player.retiring = False
         self.player.dynamic = True
         self.player.frame_pending = False
@@ -73,7 +333,7 @@ class AdaptiveRenderTests(unittest.TestCase):
         self.widget._tick()
         self.widget.deleteLater()
 
-    def tick(self, dt=0, events=()):
+    def tick(self, dt: float = 0, events=()):
         self.now += dt
         self.events.append(list(events))
         self.widget._tick()
@@ -95,15 +355,159 @@ class AdaptiveRenderTests(unittest.TestCase):
                                'source_fps': fps})
             self.tick(.05, events)
 
-    def test_low_fps_remains_measurable(self):
+    def test_buffering_interrupts_measurement_and_resume_starts_fresh(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.5)
+        self.assertIsNotNone(self.widget._auto_started)
+        self.tick(events=[{'kind': 'buffering', 'active': True}])
+        sample = self.widget.sample_render_metrics()
+        self.assertTrue(sample['buffering'])
+        self.assertIsNone(sample['window_gui_acquired_fps'])
+        self.assertIsNone(sample['efficiency_percent'])
+        self.exercise(10, 3)
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertIsNone(self.widget._auto_started)
+        self.tick(events=[{'kind': 'buffering', 'active': False}])
+        sample = self.widget.sample_render_metrics()
+        self.assertFalse(sample['buffering'])
+        self.assertEqual(sample['window_gui_acquired_frames'], 0)
+        self.exercise(10, 1.5)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(10, .8)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_full_batch_resets_auto_before_buffering_in_next_batch(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.95)
+        self.assertIsNotNone(self.widget._auto_started)
+        self.assertIsNone(self.widget._auto_cap)
+        self.events.extend([[{'kind': 'volume_ack', 'volume': '100'}] * 64,
+                            [{'kind': 'buffering', 'active': True}]])
+        self.now += .1
+        self.widget._tick()
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertIsNone(self.widget._auto_started)
+        self.assertFalse(self.player.buffering)
+        self.now += .05
+        self.widget._tick()
+        self.assertTrue(self.player.buffering)
+        self.assertIsNone(self.widget._auto_cap)
+        self.tick(events=[{'kind': 'buffering', 'active': False}])
+        self.exercise(10, 1.5)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(10, .8)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_full_batch_without_buffering_requires_fresh_auto_interval(self):
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.95)
+        self.assertIsNotNone(self.widget._auto_started)
+        self.tick(.1, [{'kind': 'volume_ack', 'volume': '100'}] * 64)
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertIsNone(self.widget._auto_started)
+        self.tick(.05, [{'kind': 'frame'}])
+        self.assertIsNotNone(self.widget._auto_started)
+        self.exercise(10, 1.5)
+        self.assertIsNone(self.widget._auto_cap)
+        self.exercise(10, .8)
+        self.assertEqual(self.widget._auto_cap, 1440)
+
+    def test_short_buffering_transition_in_one_batch_resets_observation(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.5)
+        epoch = self.widget.render_metrics()['player_epoch']
+        self.tick(events=[{'kind': 'buffering', 'active': True},
+                          {'kind': 'buffering', 'active': False}])
+        self.assertFalse(self.widget.sample_render_metrics()['buffering'])
+        self.assertEqual(self.widget.render_metrics()['player_epoch'], epoch + 2)
+        self.assertIsNone(self.widget._auto_started)
+        self.exercise(10, 1.5)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_buffering_preserves_disabled_metrics_but_resets_auto(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1)
+        self.widget.set_render_metrics_enabled(False)
+        frozen = self.widget.render_metrics()
+        self.assertGreater(frozen['gui_acquired_frames'], 0)
+        for active in (True, False):
+            self.tick(.1, [{'kind': 'buffering', 'active': active}])
+            snapshot = self.widget.render_metrics()
+            self.assertEqual(snapshot['buffering'], active)
+            for key in ('frame_notifications', 'coalesced_notifications', 'gui_acquired_frames',
+                        'elapsed_seconds', 'gui_acquired_fps', 'player_epoch'):
+                self.assertEqual(snapshot[key], frozen[key], key)
+            self.assertIsNone(self.widget._auto_started)
+        self.widget.set_render_metrics_enabled(True)
+        self.assertEqual(self.widget.render_metrics()['gui_acquired_frames'], 0)
+
+    def test_coalesced_buffering_interrupt_resets_active_observation(self):
+        self.player.buffering = False
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 1.5)
+        epoch = self.widget.render_metrics()['player_epoch']
+        self.tick(events=[{'kind': 'buffering', 'active': False, 'interrupted': True}])
+        self.assertEqual(self.widget.render_metrics()['player_epoch'], epoch + 1)
+        self.assertIsNone(self.widget._auto_started)
+        self.exercise(10, 1.5)
+        self.assertIsNone(self.widget._auto_cap)
+
+    def test_pending_buffering_does_not_affect_current_player(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        pending = MagicMock()
+        pending.buffering = False
+        pending.retiring = False
+        pending.dynamic = False
+        pending.frame_pending = False
+        pending.exited.return_value = False
+        pending.events.return_value = iter([{'kind': 'buffering', 'active': True}])
+        self.widget.pending = pending
+        self.tick(.1)
+        self.assertTrue(pending.buffering)
+        self.assertFalse(self.widget.sample_render_metrics()['buffering'])
+        self.widget.pending = None
+        self.widget.current = pending
+        self.assertTrue(self.widget.sample_render_metrics()['buffering'])
+
+    def test_low_fps_without_buffering_remains_measurable(self):
         self.widget.set_render_metrics_enabled(True)
         self.tick()
         self.reply(20)
         self.widget.sample_render_metrics()
         self.exercise(2, 1)
         sample = self.widget.sample_render_metrics()
+        self.assertFalse(sample['buffering'])
         self.assertAlmostEqual(sample['window_gui_acquired_fps'], 2.0)
         self.assertAlmostEqual(sample['efficiency_percent'], 10.0)
+
+    def test_unknown_cache_state_disables_auto_until_known(self):
+        self.player.buffering = None
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        self.reply(20)
+        self.exercise(10, 3)
+        self.assertIsNone(self.widget.render_metrics()['buffering'])
+        self.assertIsNone(self.widget._auto_cap)
+        self.assertIsNone(self.widget._auto_started)
+        self.tick(events=[{'kind': 'buffering', 'active': False}])
+        self.exercise(10, 2.4)
+        self.assertEqual(self.widget._auto_cap, 1440)
+        self.tick(events=[{'kind': 'buffering', 'active': None}])
+        self.assertIsNone(self.widget.render_metrics()['buffering'])
+        self.assertIsNone(self.widget._auto_started)
 
     def test_auto_threshold_steps_and_resize_reset(self):
         self.tick()
@@ -119,7 +523,10 @@ class AdaptiveRenderTests(unittest.TestCase):
         self.exercise(10, 2.2)
         self.assertEqual(self.widget._auto_cap, 1080)
         self.exercise(20, 2.2)
-        self.assertLessEqual(self.widget._auto_cap, 1080)
+        cap = self.widget._auto_cap
+        self.assertIsNotNone(cap)
+        assert cap is not None
+        self.assertLessEqual(cap, 1080)
 
     def test_successful_window_starts_a_new_nonoverlapping_window(self):
         self.tick()
@@ -176,6 +583,70 @@ class AdaptiveRenderTests(unittest.TestCase):
                     self.widget._source_at = self.widget._last_copy_at = self.now
                     self.widget._update_auto(self.now)
                     self.assertEqual(self.widget._auto_cap, 1440 if reduces else None)
+
+    def test_selected_decoder_freshness_and_independent_source_fps(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        request = self.widget._source_expected
+        self.tick(events=[{'kind': 'render_stats', 'request': request,
+                           'source_fps': None, 'hwdec_current': 'no'}])
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertEqual(sample['hwdec_current'], 'no')
+        self.now += 2
+        self.assertEqual(self.widget.sample_render_metrics()['hwdec_current'], 'no')
+        self.now += .01
+        self.assertIsNone(self.widget.sample_render_metrics()['hwdec_current'])
+        self.tick()
+        self.tick(events=[{'kind': 'render_stats', 'request': self.widget._source_expected,
+                           'source_fps': 25, 'hwdec_current': 'vaapi-copy'}])
+        self.assertEqual(self.widget.sample_render_metrics()['hwdec_current'], 'vaapi-copy')
+        self.tick(1)
+        self.tick(events=[{'kind': 'render_stats', 'request': self.widget._source_expected,
+                           'source_fps': 25, 'hwdec_current': 'https://secret.example/video'}])
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['source_fps'], 25)
+        self.assertIsNone(sample['hwdec_current'])
+
+    def test_delayed_matching_stats_use_request_time_for_freshness(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        request = self.widget._source_expected
+        self.tick(1.9, [{'kind': 'render_stats', 'request': request,
+                         'source_fps': 25, 'hwdec_current': 'no'}])
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['source_fps'], 25)
+        self.assertEqual(sample['hwdec_current'], 'no')
+        request = self.widget._source_expected
+        self.now += .11
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertIsNone(sample['hwdec_current'])
+        self.tick(2, [{'kind': 'render_stats', 'request': request,
+                       'source_fps': 99, 'hwdec_current': 'cuda'}])
+        sample = self.widget.sample_render_metrics()
+        self.assertIsNone(sample['source_fps'])
+        self.assertIsNone(sample['hwdec_current'])
+        self.tick(events=[{'kind': 'render_stats', 'request': self.widget._source_expected,
+                           'source_fps': 30, 'hwdec_current': 'no'}])
+        sample = self.widget.sample_render_metrics()
+        self.assertEqual(sample['source_fps'], 30)
+        self.assertEqual(sample['hwdec_current'], 'no')
+
+    def test_selected_decoder_rejects_stale_reply_and_resets_on_player_change(self):
+        self.widget.set_render_metrics_enabled(True)
+        self.tick()
+        old_request = self.widget._source_expected
+        self.tick(1)
+        request = self.widget._source_expected
+        self.tick(events=[{'kind': 'render_stats', 'request': old_request, 'hwdec_current': 'cuda'},
+                          {'kind': 'render_stats', 'request': request, 'hwdec_current': 'no'}])
+        self.assertEqual(self.widget.sample_render_metrics()['hwdec_current'], 'no')
+        self.widget.current = None
+        self.assertIsNone(self.widget.sample_render_metrics()['hwdec_current'])
+        self.widget.current = self.player
+        self.tick(events=[{'kind': 'render_stats', 'request': request, 'hwdec_current': 'cuda'}])
+        self.assertIsNone(self.widget.sample_render_metrics()['hwdec_current'])
 
     def test_target_metrics_freshness_manual_and_source_ratio(self):
         self.widget.set_render_metrics_enabled(True)
@@ -323,7 +794,8 @@ class AdaptiveRenderTests(unittest.TestCase):
         self.tick(3, [{'kind': 'render_stats', 'request': request, 'source_fps': 20},
                       {'kind': 'frame'}])
         self.assertIsNone(self.widget._auto_cap)
-        self.assertIsNotNone(self.widget._auto_started)
+        self.assertIsNone(self.widget._auto_started)
+        self.assertIsNone(self.widget.sample_render_metrics()['source_fps'])
         self.exercise(10, 1.8)
         self.assertIsNone(self.widget._auto_cap)
 
@@ -495,6 +967,28 @@ class RealMpvTests(unittest.TestCase):
         assert current is not None
         return current
 
+
+    def test_real_worker_fallback_backend_reaches_application_log(self):
+        with (patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '1', 'DISPLAY': ':65432'}),
+              self.assertLogs('zaptux.audio', level='INFO') as captured):
+            player = self.ready()
+        records = [r for r in captured.records if getattr(r, 'renderer_backend', None)]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].__dict__['renderer_backend'], 'software')
+        self.assertEqual(records[0].__dict__['worker_pid'], player.process.pid)
+        self.assertNotIn(self.video, repr([r.__dict__ for r in captured.records]))
+
+    @unittest.skipUnless(os.environ.get('ZAPTUX_RUN_EGL_TESTS') == '1' and os.environ.get('DISPLAY'),
+                         'explicit X11 EGL test opt-in required')
+    def test_real_egl_backend_reaches_application_log(self):
+        with (patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '1'}),
+              self.assertLogs('zaptux.audio', level='INFO') as captured):
+            player = self.ready()
+        records = [r for r in captured.records if getattr(r, 'renderer_backend', None)]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].__dict__['renderer_backend'], 'x11-egl')
+        self.assertEqual(records[0].__dict__['worker_pid'], player.process.pid)
+        self.assertNotIn(self.video, repr([r.__dict__ for r in captured.records]))
 
     def test_real_default_resolution_and_detail(self):
         video = str(Path(self.tmp.name) / 'detail.mkv')
@@ -897,9 +1391,13 @@ class RealMpvTests(unittest.TestCase):
 
 
     def test_real_render_stats_protocol_with_auto_and_no_overlay(self):
-        self.ready()
-        self.wait(lambda: self.widget.sample_render_metrics()['source_fps'] is not None)
-        self.assertAlmostEqual(self.widget.sample_render_metrics()['source_fps'], 15.0, delta=0.1)
+        # FFV1 is decoded in software; do not infer decoding from the renderer.
+        with patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '0'}):
+            self.ready()
+        self.wait(lambda: self.widget.sample_render_metrics()['hwdec_current'] is not None)
+        sample = self.widget.sample_render_metrics()
+        self.assertAlmostEqual(sample['source_fps'], 15.0, delta=0.1)
+        self.assertEqual(sample['hwdec_current'], 'no')
 
 
     def test_real_start_offset_seeks_into_local_video(self):

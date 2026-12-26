@@ -1,5 +1,7 @@
 """Experimental integration of the setup, configuration and video experiments."""
 
+from __future__ import annotations
+
 import logging
 import os
 import random
@@ -11,7 +13,7 @@ from dataclasses import asdict, replace
 from datetime import date
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,7 +70,7 @@ from app.session_store import load as load_sessions
 from app.session_store import restore as restore_sessions
 from app.session_store import snapshot as snapshot_sessions
 from app.video_area import VideoArea
-from app.window_shape import RoundedWindowEffect
+from app.window_shape import RoundedWindowEffect, native_video_region
 from app.youtube_session_worker import YouTubeSessionCursor, YouTubeSessionWorker
 from channels import ConfigError, ConfigStore, Settings
 from mpv_handoff.video import VideoWidget
@@ -77,8 +79,26 @@ from virtual_tv.discovery import youtube_channel_url
 from virtual_tv.incremental_session import IncrementalSession
 from virtual_tv.session import LocalDirectoryRecovery, Session
 
+if TYPE_CHECKING:
+    from app.native_overlay import NativeOverlay
 
-DEFAULT_VIDEO_FACTORY = partial(VideoWidget, dynamic_resize=True)
+
+class AppVideoWidget(VideoWidget):
+    def _player_render_options(self, mode):
+        if mode not in ('software', 'software_low'):
+            update_clip = getattr(self, 'native_clip_updater', None)
+            if update_clip is not None:
+                update_clip(strict=True)
+        if mode in ('auto', 'hardware') and getattr(self, 'overlay_unavailable', False):
+            raise RuntimeError('native HUD overlay unavailable')
+        try:
+            return super()._player_render_options(mode)
+        except (OSError, RuntimeError, ValueError):
+            playback_log.exception('native video host initialization failed')
+            raise
+
+
+DEFAULT_VIDEO_FACTORY = partial(AppVideoWidget, dynamic_resize=True)
 
 
 class YouTubeSession(IncrementalSession):
@@ -129,6 +149,7 @@ class Window(QMainWindow):
         self.initial_fullscreen = None
         self.updating_window_style = False
         self.fitting_borderless = False
+        self.native_clip_pending = False
         self.borderless_drag = None
         self.borderless_custom_resize = None
         self.borderless_custom_move = None
@@ -168,7 +189,9 @@ class Window(QMainWindow):
         self.numeric_deadline = None
         self.closing = False
         self.shutdown_complete = False
+        self.restart_requested = False
         self.video_resetting = False
+        self.style_reset_selection = None
         self.video_factory = video_factory
         if cache_path is None:
             cache_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
@@ -215,9 +238,18 @@ class Window(QMainWindow):
         self.stack.addWidget(self.video)
         self.stack.addWidget(self.status)
         self.setCentralWidget(self.video_area)
-        self.hud = Hud(self.video_area.surface)
+        self.video.native_clip_updater = self.update_native_clip
+        self.video._app_native_clip_used = False
+        self.native_overlay: NativeOverlay | None = None
+        self.overlay_unavailable = False
+        self.ensure_native_overlay()
+        self.configure_render_mode()
+        overlay_parent = self.native_overlay or self.video_area.surface
+        self.hud = Hud(overlay_parent)
+        if self.native_overlay is not None:
+            self.native_overlay.attach_hud(self.hud)
         self.hud.set_pinned(self.settings.banner_mode == 'always')
-        self.diagnostics_label = QLabel(self.video_area.surface)
+        self.diagnostics_label = QLabel(overlay_parent)
         self.diagnostics_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.diagnostics_label.setStyleSheet('background: rgba(0, 0, 0, 190); color: white; padding: 6px;')
         self.diagnostics_label.move(12, 12)
@@ -291,13 +323,20 @@ class Window(QMainWindow):
         return horizontal | vertical if horizontal and vertical else Qt.Edge(0)
 
     def eventFilter(self, watched, event):
+        if (watched in (self, self.video_area, self.video_area.surface, self.video) and
+                event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.WindowStateChange,
+                                 QEvent.Type.ScreenChangeInternal,
+                                 getattr(QEvent.Type, 'DevicePixelRatioChange', QEvent.Type.ScreenChangeInternal))):
+            self.schedule_native_clip()
         if event.type() == QEvent.Type.WindowStateChange and watched is self:
             self.borderless_drag = None
             self.borderless_custom_resize = None
             self.borderless_custom_move = None
             self.borderless_resize_edges = Qt.Edge(0)
-            for surface in (self, self.video_area, self.video_area.surface, self.status, self.video):
-                surface.unsetCursor()
+            for surface in (self, self.video_area, self.video_area.surface, self.status, self.video,
+                            self.native_overlay):
+                if surface is not None:
+                    surface.unsetCursor()
         elif event.type() == QEvent.Type.Leave:
             watched.unsetCursor()
         if isinstance(event, QMouseEvent):
@@ -323,8 +362,9 @@ class Window(QMainWindow):
                 if not event.buttons() & Qt.MouseButton.LeftButton:
                     self.borderless_resize_edges = Qt.Edge(0)
                 self.hud.notify_mouse_move(global_pos)
-                for surface in (self, self.video_area, self.video_area.surface, self.status, self.video):
-                    if surface is not watched:
+                for surface in (self, self.video_area, self.video_area.surface, self.status, self.video,
+                                self.native_overlay):
+                    if surface is not None and surface is not watched:
                         surface.unsetCursor()
                 over_hud = self.hud.isVisible() and self.hud.rect().contains(point)
                 edges = (self.borderless_edges(self.mapFromGlobal(global_pos))
@@ -643,6 +683,18 @@ class Window(QMainWindow):
         self.direct_auth_retry_at = None
 
     def select(self, number, *, fresh=False):
+        # A retiring native widget cannot accept loads; retain only the latest selection.
+        if self.video_resetting and self.style_reset_selection is not None:
+            channels = tuple(c for c in self.settings.channels if c.active and c.source.strip())
+            channel = next((c for c in channels if c.number == number), channels[0] if channels else None)
+            self.selected = channel.number if channel is not None else None
+            self.style_reset_selection = (self.selected, fresh)
+            self.navigation_target = self.navigation_deadline = None
+            self.clear_numeric_input()
+            if channel is not None:
+                self.persist(replace(self.settings, last_channel=channel.number))
+                self.update_hud(channel, 'loading')
+            return
         self.clear_numeric_input()
         self.clear_direct_auth_retry(cancelled=True)
         self.offline_retrying = fresh
@@ -1123,9 +1175,15 @@ class Window(QMainWindow):
         target_text = f'{target:.1f} fps' if target is not None else '—'
         auto_target = (f'  |  Auto target: {target_text}'
                        if self.settings.render_resolution in ('auto', 'auto_session') else '')
+        fps = metrics['window_gui_acquired_fps']
+        fps_text = f'{fps:.1f}' if fps is not None else '—'
+        decoder = metrics.get('hwdec_current')
+        decoder_text = '—' if decoder is None else ('SW' if decoder == 'no' else f'HW ({decoder})')
+        buffering = metrics.get('buffering')
+        buffering_text = '  |  Buffering' if buffering is True else ('  |  Cache state unknown' if buffering is None else '')
         self.diagnostics_label.setText(
-            f"GUI: {metrics['window_gui_acquired_fps']:.1f} fps / {source_text} source fps  ({percent_text})\n"
-            f"Rendering: {render_text}{auto_target}"
+            f"GUI: {fps_text} fps / {source_text} source fps  ({percent_text}){buffering_text}\n"
+            f"Rendering: {render_text}{auto_target}  |  Decoder: {decoder_text}"
         )
         self.diagnostics_label.adjustSize()
         self.diagnostics_label.raise_()
@@ -1310,6 +1368,32 @@ class Window(QMainWindow):
         self.fit_borderless_window(driver)
         self.update_window_mask()
 
+    def schedule_native_clip(self):
+        if not self.native_clip_pending and not self.closing:
+            self.native_clip_pending = True
+            QTimer.singleShot(0, self, self.update_native_clip)
+
+    def update_native_clip(self, *, strict=False):
+        self.native_clip_pending = False
+        if self.closing:
+            return
+        setter = getattr(self.video, 'set_native_clip', None)
+        if setter is None:
+            return
+        try:
+            rounded = (getattr(self.settings, 'borderless_windowed', False)
+                       and not self.isFullScreen() and not self.isMaximized())
+            region = (native_video_region(self.video_area, self.video, self.video.devicePixelRatioF())
+                      if rounded else None)
+            if region is None and not self.video._app_native_clip_used:
+                return
+            setter(region)
+            self.video._app_native_clip_used = True
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            playback_log.exception('native video clipping update failed')
+            if strict:
+                raise
+
     def update_window_mask(self, fullscreen=None):
         if not hasattr(self, 'rounded_window_effect'):
             return
@@ -1318,6 +1402,7 @@ class Window(QMainWindow):
         self.rounded_window_effect.setEnabled(
             bool(getattr(self.settings, 'borderless_windowed', False))
             and not fullscreen and not self.isMaximized())
+        self.schedule_native_clip()
 
     def fit_borderless_window(self, driver=None):
         if (self.fitting_borderless or not hasattr(self, 'video_area')
@@ -1352,6 +1437,9 @@ class Window(QMainWindow):
                 self.fitting_borderless = False
 
     def apply_window_style(self, fullscreen):
+        # Saved native flags must not touch the existing host before restart.
+        if self.restart_requested:
+            return
         self.borderless_drag = None
         self.borderless_custom_resize = None
         self.borderless_custom_move = None
@@ -1387,14 +1475,53 @@ class Window(QMainWindow):
             self.fit_borderless_window()
         self.update_window_mask(fullscreen)
 
+    def ensure_native_overlay(self):
+        wants_native = (self.settings.render_mode in ('auto', 'hardware') or
+                        (self.settings.render_mode is None and os.environ.get('ZAPTUX_NATIVE_VIDEO') == '1'))
+        if not wants_native or QApplication.platformName() != 'xcb' or self.native_overlay is not None:
+            return
+        try:
+            from app.native_overlay import NativeOverlay
+            self.native_overlay = NativeOverlay(self.video_area.surface)
+        except (OSError, RuntimeError, AttributeError) as exc:
+            self.overlay_unavailable = True
+            print(f'Native HUD overlay unavailable: {exc}', file=sys.stderr)
+            return
+        self.overlay_unavailable = False
+        self.track_mouse(self.native_overlay)
+        if hasattr(self, 'hud'):
+            hud_visible = not self.hud.isHidden()
+            diagnostics_visible = not self.diagnostics_label.isHidden()
+            self.hud.setParent(self.native_overlay)
+            self.native_overlay.attach_hud(self.hud)
+            self.diagnostics_label.setParent(self.native_overlay)
+            self.hud.setVisible(hud_visible)
+            self.diagnostics_label.setVisible(diagnostics_visible)
+            self.native_overlay.follow_host()
+
+    def configure_render_mode(self):
+        self.video.overlay_unavailable = self.overlay_unavailable
+        if self.overlay_unavailable and self.settings.render_mode is None:
+            if getattr(self.video, '_native_parent', None) is not None:
+                self.video._overlay_suspended_native = True
+                self.video._native_parent = None
+        elif not self.overlay_unavailable and getattr(self.video, '_overlay_suspended_native', False):
+            # Restore lazy host creation, not the potentially stale X11 window ID.
+            if self.video._native_parent is None and getattr(self.video, '_native_x11', None) is not None:
+                self.video._native_parent = 0
+            self.video._overlay_suspended_native = False
+        self.video.set_render_mode(self.settings.render_mode)
+
     def apply_live_options(self):
+        self.ensure_native_overlay()
+        self.configure_render_mode()
         self.video.set_render_resolution(self.settings.render_resolution)
         self.toggle_diagnostics(self.settings.playback_diagnostics)
         self.hud.set_pinned(self.settings.banner_mode == 'always')
         self.apply_window_style(self.isFullScreen())
 
     def open_setup(self):
-        if self.closing or self.config_error or self.setup_open:
+        if self.closing or self.config_error or self.setup_open or self.restart_requested:
             return
         self.setup_open = True
         try:
@@ -1404,6 +1531,16 @@ class Window(QMainWindow):
             observations, self.deferred_availability = self.deferred_availability, []
             for channel, live, observed_day in observations:
                 self.observe_channel(channel, live, observed_day)
+            if self.restart_requested:
+                QTimer.singleShot(0, self, self.close_for_restart)
+
+    def close_for_restart(self):
+        if self.closing:
+            return
+        if 'APPIMAGE' in os.environ:
+            QMessageBox.information(self, 'Restart required',
+                                    'The settings were saved. ZapTux will close; please restart the AppImage manually.')
+        self.close()
 
     def run_setup(self):
         self.navigation_target = None
@@ -1454,9 +1591,23 @@ class Window(QMainWindow):
         except (ValueError, TypeError) as exc:
             QMessageBox.warning(self, 'Configuration error', str(exc))
             return
+        style_changed = (updated.always_on_top != self.settings.always_on_top
+                         or updated.borderless_windowed != self.settings.borderless_windowed)
+        restart = style_changed and getattr(self.video, '_native_parent', None) is not None
+        if restart:
+            playable = [c.number for c in updated.channels if c.active and c.source.strip()]
+            choice = selected if self.selected is not None else updated.last_channel
+            if playable:
+                updated = replace(updated, last_channel=choice if choice in playable else playable[0])
+        mode_only = (updated.render_mode != self.settings.render_mode and
+                     replace(updated, render_mode=self.settings.render_mode) == self.settings)
         if self.persist(updated):
+            if restart:
+                self.restart_requested = True
+                return
             self.apply_live_options()
-            self.select(selected if self.selected is not None else updated.last_channel)
+            if not self.closing and not mode_only:
+                self.select(selected if self.selected is not None else updated.last_channel)
 
     def clear_numeric_input(self):
         self.numeric_digits = ''
@@ -1540,16 +1691,30 @@ class Window(QMainWindow):
             old.hide()
             old.deleteLater()
             self.video = self.video_factory(self)
+            self.video.native_clip_updater = self.update_native_clip
+            self.video._app_native_clip_used = False
             self.video.set_volume(self.volume_slider.value())
             self.video.set_render_resolution(self.settings.render_resolution)
+            self.configure_render_mode()
             if self.settings.render_resolution == 'auto_session':
                 self.video.restore_session_render_cap(session_cap)
             self.video.set_render_metrics_enabled(self.settings.playback_diagnostics)
             self.track_mouse(self.video)
             self.video.shutdown_finished.connect(self.on_shutdown_finished)
             self.stack.insertWidget(0, self.video)
+            self.schedule_native_clip()
             self.video_resetting = False
-            self.start_pending()
+            if self.style_reset_selection is not None:
+                selection, fresh = self.style_reset_selection
+                self.style_reset_selection = None
+                self.live_player = self.live_channel = self.loading_channel = None
+                self.live_virtual = None
+                self.offline_static = None
+                navigation = self.navigation_target, self.navigation_deadline
+                self.select(selection, fresh=fresh)
+                self.navigation_target, self.navigation_deadline = navigation
+            else:
+                self.start_pending()
 
     def finish_close_if_ready(self):
         if (self.closing and self.video_shutdown_done and not self.discovery_workers
@@ -1572,7 +1737,8 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if not self.closing:
-            if self.settings.borderless_windowed and self.display_tracking and not self.config_error:
+            if (not self.restart_requested and self.settings.borderless_windowed
+                    and self.display_tracking and not self.config_error):
                 geometry = self.current_borderless_geometry()
                 if geometry.isValid():
                     saved = geometry.getRect()
@@ -1583,6 +1749,8 @@ class Window(QMainWindow):
             self.borderless_custom_move = None
             self.borderless_resize_edges = Qt.Edge(0)
             self.closing = True
+            if self.native_overlay is not None:
+                self.native_overlay.shutdown()
             self.clear_direct_auth_retry(cancelled=True)
             self.hide()
             self.offline_check_timer.stop()
@@ -1622,8 +1790,16 @@ def configure_audio_log(cache_dir):
     try:
         directory = Path(cache_dir)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = directory / f'audio-{os.getpid()}.log'
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        for attempt in range(100):
+            suffix = '' if attempt == 0 else f'-{attempt}'
+            path = directory / f'audio-{os.getpid()}{suffix}.log'
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError('all diagnostic log names are in use')
         stream = os.fdopen(fd, 'w', encoding='utf-8', buffering=1)
     except OSError as exc:
         print(f'Audio diagnostic log unavailable: {type(exc).__name__}', file=sys.stderr)
@@ -1639,6 +1815,8 @@ def configure_audio_log(cache_dir):
 
 
 def main():
+    executable = sys.executable
+    original_argv = tuple(sys.orig_argv)
     plugins = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
     if prefer_xwayland(os.environ, sys.argv, (plugins / 'platforms' / 'libqxcb.so').is_file()):
         os.environ['QT_QPA_PLATFORM'] = 'xcb'
@@ -1655,7 +1833,16 @@ def main():
     window = Window(ConfigStore(Path(directory) / 'settings.json'))
     window.shutdown_finished.connect(app.quit)
     window.show_initial()
-    return app.exec()
+    result = app.exec()
+    if window.restart_requested and window.shutdown_complete and 'APPIMAGE' not in os.environ:
+        try:
+            os.execv(executable, original_argv)
+        except (OSError, ValueError) as exc:
+            message = f'Could not restart ZapTux: {exc}. The settings were saved; please restart manually.'
+            print(message, file=sys.stderr)
+            QMessageBox.critical(None, 'Restart failed', message)
+            return 1
+    return result
 
 
 if __name__ == '__main__':

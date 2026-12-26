@@ -3,6 +3,9 @@
 from dataclasses import asdict
 from unittest.mock import patch
 
+from main import AppVideoWidget
+from PySide6.QtWidgets import QApplication, QWidget
+
 from PySide6.QtWidgets import QDialog, QLabel
 
 from app import app_test_support
@@ -30,6 +33,153 @@ class RenderIntegrationTests(app_test_support.AppTestCase):
         window.on_shutdown_finished()
         self.assertIsNot(window.video, old)
         return old
+
+    def test_render_modes_startup_setup_and_replacement_without_reload(self):
+        from dataclasses import replace
+        for mode in (None, 'auto', 'hardware', 'software', 'software_low'):
+            with self.subTest(mode=mode):
+                self.store.save(replace(self.settings(), render_mode=mode))
+                window = self.window()
+                self.assertEqual(window.video.render_mode, mode)
+                window.show_initial()
+                self.app.processEvents()
+                loads = list(window.video.loads)
+                current = window.video.current
+                next_mode = 'software_low' if mode != 'software_low' else 'auto'
+                self.save_setup(window, render_mode=next_mode)
+                self.assertEqual(self.store.load().render_mode, next_mode)
+                self.assertEqual(window.video.render_mode, next_mode)
+                self.assertEqual(window.video.loads, loads)
+                self.assertIs(window.video.current, current)
+                self.replace_video(window)
+                self.assertEqual(window.video.render_mode, next_mode)
+
+    def test_cancelled_or_failed_mode_save_does_not_change_player(self):
+        from channels import ConfigError
+        self.store.save(self.settings())
+        window = self.window()
+        original = window.video.render_mode
+        data = asdict(window.settings)
+        data['render_mode'] = 'hardware'
+        for accepted, failure in ((False, False), (True, True)):
+            with self.subTest(accepted=accepted), patch('main.SetupDialog') as dialog, \
+                    patch('main.QMessageBox.warning'), \
+                    patch.object(self.store, 'save', side_effect=ConfigError('failed') if failure else None,
+                                 wraps=None if failure else self.store.save):
+                dialog.return_value.exec.return_value = (QDialog.DialogCode.Accepted if accepted
+                                                          else QDialog.DialogCode.Rejected)
+                dialog.return_value.result_settings.return_value = data
+                window.open_setup()
+                self.assertEqual(window.video.render_mode, original)
+                self.assertEqual(window.settings.render_mode, original)
+
+    def test_overlay_created_when_switching_to_native_and_retained_for_software(self):
+        from dataclasses import replace
+        self.store.save(replace(self.settings(), render_mode='software'))
+        class Overlay(QWidget):
+            def attach_hud(self, hud):
+                self.hud = hud
+            def follow_host(self):
+                pass
+            def shutdown(self):
+                pass
+        with patch.object(QApplication, 'platformName', return_value='xcb'), \
+                patch('app.native_overlay.NativeOverlay', Overlay):
+            window = self.window()
+            self.assertIsNone(window.native_overlay)
+            self.save_setup(window, render_mode='auto')
+            overlay = window.native_overlay
+            self.assertIsNotNone(overlay)
+            self.assertIs(window.hud.parentWidget(), overlay)
+            self.assertIs(window.diagnostics_label.parentWidget(), overlay)
+            self.save_setup(window, render_mode='software')
+            self.assertIs(window.native_overlay, overlay)
+            self.assertIs(window.hud.parentWidget(), overlay)
+
+    def test_legacy_overlay_failure_recovers_native_host_on_later_setup(self):
+        import os
+        from dataclasses import replace
+        from pathlib import Path
+        from main import Window
+        from PySide6.QtGui import QGuiApplication
+
+        class Overlay(QWidget):
+            def attach_hud(self, hud):
+                self.hud = hud
+            def follow_host(self):
+                pass
+            def shutdown(self):
+                pass
+
+        for mode in ('auto', 'hardware'):
+            with self.subTest(mode=mode), patch.dict(os.environ, {'ZAPTUX_NATIVE_VIDEO': '1'}), \
+                    patch.object(QApplication, 'platformName', return_value='xcb'), \
+                    patch.object(QGuiApplication, 'platformName', return_value='xcb'), \
+                    patch('mpv_handoff.video.X11Native') as x11, \
+                    patch('app.native_overlay.NativeOverlay', side_effect=RuntimeError('test failure')) as overlay:
+                self.store.save(replace(self.settings(), render_mode=None))
+                x11.return_value.window_exists.return_value = True
+                window = Window(self.store, lambda parent: AppVideoWidget(parent, audio='null'),
+                                cache_path=Path(self.temp.name) / mode / 'metadata.json')
+                window.video.defer_shutdown = False
+                self.windows.append(window)
+                window.video.timer.stop()
+                self.assertIsNone(window.video._native_parent)
+                self.assertIs(window.video._native_x11, x11.return_value)
+                overlay.side_effect = Overlay
+                self.save_setup(window, render_mode=mode)
+                self.assertFalse(window.overlay_unavailable)
+                self.assertIsNotNone(window.native_overlay)
+                options = window.video._player_render_options(mode)
+                self.assertEqual(options['render_backend'], 'native')
+                self.assertGreater(options['native_parent'], 0)
+                self.assertFalse(window.restart_requested)
+                window.close()
+                window.video._tick()
+                self.app.processEvents()
+
+    def test_failed_overlay_blocks_native_but_not_software(self):
+        from dataclasses import replace
+        for mode in ('auto', 'hardware'):
+            with self.subTest(mode=mode), patch.object(QApplication, 'platformName', return_value='xcb'), \
+                    patch('app.native_overlay.NativeOverlay', side_effect=RuntimeError('test failure')):
+                self.store.save(replace(self.settings(), render_mode=mode))
+                window = self.window()
+                self.assertTrue(window.video.overlay_unavailable)
+                self.assertEqual(window.video.render_mode, mode)
+        widget = AppVideoWidget()
+        widget.overlay_unavailable = True
+        for mode in ('auto', 'hardware'):
+            with self.assertRaisesRegex(RuntimeError, 'overlay unavailable'):
+                widget._player_render_options(mode)
+        self.assertEqual(widget._player_render_options('software'), {'render_backend': 'software'})
+        widget.shutdown()
+
+    def test_overlay_failure_auto_retries_software_but_hardware_errors(self):
+        from mpv_handoff import video
+        from mpv_handoff.test_live_race_widget import FakePlayer
+        from mpv_handoff.test_native_fallback import FallbackPlayer
+        FakePlayer.instances = []
+        with patch.object(video, 'Player', FallbackPlayer):
+            widget = AppVideoWidget(audio='null', max_processes=3, frame_size=(640, 360))
+            widget.timer.stop()
+            widget.overlay_unavailable = True
+            widget.set_render_mode('auto')
+            widget.load_file('auto')
+            widget._tick()
+            self.assertEqual(widget._waiting_mode, 'software')
+            widget._tick()
+            self.assertEqual(widget.pending.render_backend, 'software')
+            widget.set_render_mode('hardware')
+            widget.load_file('strict')
+            widget._tick()
+            self.assertEqual(widget.status[0], 'error')
+            self.assertIsNone(widget.waiting)
+            widget.shutdown()
+            for player in FakePlayer.instances:
+                player.reaped = True
+            widget._tick()
+            widget.deleteLater()
 
     def test_startup_applies_every_saved_resolution(self):
         for resolution in ('auto', 'auto_session', '720p', '1080p', '1440p', '2160p'):
@@ -157,6 +307,33 @@ class RenderIntegrationTests(app_test_support.AppTestCase):
         self.assertIn('25.0', label.text())
         self.assertIn('854 × 480', label.text())
         self.assertIn('Auto target: 25.0 fps', label.text())
+
+    def test_diagnostics_displays_selected_decoder(self):
+        self.store.save(self.settings())
+        window = self.window()
+        self.save_setup(window, playback_diagnostics=True)
+        for value, expected in ((None, 'Decoder: —'), ('no', 'Decoder: SW'),
+                                ('vaapi-copy', 'Decoder: HW (vaapi-copy)')):
+            with self.subTest(value=value):
+                window.video.metrics.update(hwdec_current=value)
+                window.update_diagnostics()
+                self.assertIn(expected, window.diagnostics_label.text())
+
+    def test_diagnostics_displays_buffering_without_stale_fps(self):
+        self.store.save(self.settings())
+        window = self.window()
+        self.save_setup(window, playback_diagnostics=True)
+        window.video.metrics.update(buffering=True, window_gui_acquired_fps=None, efficiency_percent=None)
+        window.update_diagnostics()
+        self.assertIn('Buffering', window.diagnostics_label.text())
+        self.assertIn('GUI: — fps', window.diagnostics_label.text())
+        window.video.metrics.update(buffering=False, window_gui_acquired_fps=2.0)
+        window.update_diagnostics()
+        self.assertNotIn('Buffering', window.diagnostics_label.text())
+        self.assertIn('GUI: 2.0 fps', window.diagnostics_label.text())
+        window.video.metrics.update(buffering=None)
+        window.update_diagnostics()
+        self.assertIn('Cache state unknown', window.diagnostics_label.text())
 
     def test_diagnostics_state_survives_video_replacement(self):
         self.store.save(self.settings())
