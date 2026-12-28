@@ -426,6 +426,8 @@ class DynamicXcbShapeTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b'xcb shape')
 
     def test_main_seeds_before_dependency_scan(self):
+        self.assertIsNotNone(builder.__file__)
+        assert builder.__file__ is not None
         source = Path(builder.__file__).read_text()
         self.assertLess(source.index('seed_xcb_shape(lib, loader_cache)', source.index('def main():')),
                         source.index("candidates = [p for p in (app / 'usr').rglob"))

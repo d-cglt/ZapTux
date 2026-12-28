@@ -26,7 +26,7 @@ from video import Player, VideoWidget
 
 class PlayerFrameTests(unittest.TestCase):
     def setUp(self):
-        self.file = tempfile.TemporaryFile()
+        self.file = tempfile.TemporaryFile()  # noqa: SIM115
         self.file.truncate(4096)
         self.memory = mmap.mmap(self.file.fileno(), 4096)
         self.player = Player.__new__(Player)
@@ -50,13 +50,14 @@ class PlayerFrameTests(unittest.TestCase):
                           zip(colors[:width * height], (0, 1, 127, 128, 254, 255))]
                 self.publish(width, height, values)
                 original_flock = fcntl.flock
-                def unlock_and_mutate(fd, operation):
+                def unlock_and_mutate(fd, operation, original_flock=original_flock, values=values):
                     original_flock(fd, operation)
                     if operation == fcntl.LOCK_UN:
                         self.memory[FRAME_HEADER:FRAME_HEADER + len(values) * 4] = bytes(len(values) * 4)
                 with patch('video.fcntl.flock', side_effect=unlock_and_mutate):
                     image = self.player.frame()
                 self.assertIsNotNone(image)
+                assert image is not None
                 self.assertEqual(image.format(), QImage.Format.Format_RGB32)
                 self.assertEqual((image.width(), image.height()), (width, height))
                 for i, value in enumerate(values):
@@ -83,6 +84,9 @@ class PlayerFrameTests(unittest.TestCase):
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         resized = self.player.frame()
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(resized)
+        assert first is not None and resized is not None
         self.assertEqual((self.player.width, self.player.height), (1, 2))
         self.assertEqual([resized.pixel(0, y) for y in range(2)], [0xffabcdef, 0xff123456])
         self.assertEqual(first.pixel(0, 0), 0xff112233)
@@ -125,6 +129,55 @@ class ExitedEventDrainTests(unittest.TestCase):
 
     def send(self, kind, **values):
         self.child.send(json.dumps(dict(kind=kind, **values)).encode())
+
+    def test_pending_log_hint_before_error_does_not_set_extractor_hint(self):
+        self.widget.load_file('private-source', preserve_current_on_failure=True)
+        self.widget.waiting = None
+        self.widget.pending = self.player
+        self.player.exited.return_value = False
+        self.send('playback_log_diagnostic', classification='http_403')
+        self.send('playback_log_diagnostic', classification='https://secret.invalid')
+        self.send('playback_log_diagnostic', classification=['http_403'])
+        self.send('error', detail='private detail')
+        with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+            self.widget._tick()
+        hints = [r.__dict__['playback_log_class'] for r in captured.records if hasattr(r, 'playback_log_class')]
+        self.assertEqual(hints, ['http_403'])
+        self.assertIsNone(self.widget.extractor_hint)
+        self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
+        self.assertNotIn('private detail', repr([r.__dict__ for r in captured.records]))
+
+    def test_timeout_drains_queued_hints_without_auth_retry(self):
+        self.widget.load_file('source', preserve_current_on_failure=True)
+        self.widget.waiting = None
+        self.widget.pending = self.player
+        self.player.exited.return_value = False
+        self.widget.deadline = 0
+        self.send('playback_log_diagnostic', classification='connection_timed_out')
+        self.send('extractor_diagnostic', classification='http_403')
+        with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+            self.widget._tick()
+        self.assertEqual(self.widget.status[0], 'timeout')
+        self.assertIsNone(self.widget.extractor_hint)
+        self.assertEqual([r.__dict__['playback_log_class'] for r in captured.records if hasattr(r, 'playback_log_class')],
+                         ['connection_timed_out'])
+        self.assertEqual([r.__dict__['extractor_class'] for r in captured.records if hasattr(r, 'extractor_class')], ['http_403'])
+
+    def test_timeout_logs_queued_worker_error_without_changing_timeout(self):
+        self.widget.load_file('source', preserve_current_on_failure=True)
+        self.widget.waiting = None
+        self.widget.pending = self.player
+        self.player.exited.return_value = False
+        self.widget.deadline = 0
+        self.send('error', error_kind='end_file', mpv_reason=4, mpv_error=-13, detail='secret')
+        with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+            self.widget._tick()
+        self.assertEqual(self.widget.status[0], 'timeout')
+        failures = [r for r in captured.records if getattr(r, 'category', None) == 'timeout']
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(tuple(failures[0].__dict__[key] for key in ('error_kind', 'mpv_reason', 'mpv_error')),
+                         ('end_file', 4, -13))
+        self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
 
     def test_terminal_error_after_multiple_bounded_batches(self):
         for role in ('current', 'pending'):
@@ -1888,6 +1941,48 @@ class RealMpvTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server_thread.join()
+
+    def test_real_http_error_log_is_a_private_hint(self):
+        class Forbidden(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(403)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Forbidden)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            import app.main as app_main
+            from mpv_handoff import network_diagnostics
+
+            source = f'http://127.0.0.1:{server.server_port}/?token=secret'
+            original_connect = socket.create_connection
+
+            def connect(address, *args, **kwargs):
+                if address == ('1.1.1.1', 443):
+                    return MagicMock()
+                return original_connect(address, *args, **kwargs)
+
+            with (patch.object(network_diagnostics.socket, 'create_connection', side_effect=connect),
+                  patch('urllib.request.getproxies', return_value={}),
+                  self.assertLogs('zaptux.audio', level='WARNING') as captured):
+                self.widget.load_file(source)
+                self.wait(lambda: self.widget.status[0] in ('error', 'timeout'), 8)
+                app_main.start_network_diagnostics(1, source)
+                self.wait(lambda: any('network diagnostic channel=1' in r.getMessage()
+                                      for r in captured.records), 4)
+            self.assertIn('internet=confirmed source_http=unavailable', '\n'.join(captured.output))
+            self.assertIn('http_403', [getattr(r, 'playback_log_class', None) for r in captured.records])
+            if self.widget.extractor_hint is not None:
+                self.assertEqual(self.widget.extractor_hint, 'http_403')
+                self.assertIn('http_403', [getattr(r, 'extractor_class', None) for r in captured.records])
+            self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            server.server_close()
 
     def test_real_ytdl_hook_classification_does_not_log_extractor_text(self):
         fake_bin = Path(self.tmp.name) / 'failing-extractor-bin'

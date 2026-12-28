@@ -8,7 +8,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QRegion
 
-from mpv_handoff.x11_native import X11Native, _Rectangle, _bind
+from mpv_handoff.x11_native import X11Native, _bind, _Rectangle
 
 
 @unittest.skipUnless(os.environ.get('ZAPTUX_TEST_X11') == '1', 'requires an X11 display')
@@ -69,6 +69,7 @@ class NativeClipX11Tests(unittest.TestCase):
         finally:
             destroy(display, window)
             sync(display, 0)
+        native.hide(window)  # A worker may destroy its window before retirement.
         with self.assertRaises(OSError):
             native.set_bounding_shape(window, QRegion(QRect(0, 0, 1, 1)))
 

@@ -73,6 +73,7 @@ from app.video_area import VideoArea
 from app.window_shape import RoundedWindowEffect, native_video_region
 from app.youtube_session_worker import YouTubeSessionCursor, YouTubeSessionWorker
 from channels import ConfigError, ConfigStore, Settings
+from mpv_handoff.network_diagnostics import diagnose as diagnose_network
 from mpv_handoff.video import VideoWidget
 from setup_ui import SetupDialog
 from virtual_tv.discovery import youtube_channel_url
@@ -81,6 +82,31 @@ from virtual_tv.session import LocalDirectoryRecovery, Session
 
 if TYPE_CHECKING:
     from app.native_overlay import NativeOverlay
+
+
+_network_diagnostics_slots = threading.BoundedSemaphore(2)
+
+
+def start_network_diagnostics(channel_number, source):
+    if not _network_diagnostics_slots.acquire(blocking=False):
+        playback_log.warning('network diagnostic channel=%s result=busy', channel_number)
+        return
+
+    def run():
+        try:
+            result = diagnose_network(source)
+            playback_log.warning('network diagnostic channel=%s internet=%s source_http=%s',
+                                 channel_number, result.connectivity.value, result.source.value)
+        except Exception:  # noqa: BLE001 - diagnostics must not interrupt playback
+            playback_log.warning('network diagnostic channel=%s result=unavailable', channel_number)
+        finally:
+            _network_diagnostics_slots.release()
+
+    try:
+        threading.Thread(target=run, daemon=True, name='network-diagnostic').start()
+    except RuntimeError:
+        _network_diagnostics_slots.release()
+        playback_log.warning('network diagnostic channel=%s result=unavailable', channel_number)
 
 
 class AppVideoWidget(VideoWidget):
@@ -457,7 +483,7 @@ class Window(QMainWindow):
             else:
                 self.live_virtual = None
 
-    def observe_channel(self, channel, live, observed_day=None, *, quiet=False):
+    def observe_channel(self, channel, live, observed_day=None, *, quiet=False, allow_deactivation=True):
         if channel is None or self.closing:
             return
         self.availability_generation += 1
@@ -480,7 +506,8 @@ class Window(QMainWindow):
                 return
             updated = replace(current, offline_count=current.offline_count + 1, offline_last_date=observed_day)
         threshold = self.settings.auto_remove_after
-        deactivate = not live and current.active and threshold > 0 and updated.offline_count >= threshold
+        deactivate = (allow_deactivation and not live and current.active and threshold > 0
+                      and updated.offline_count >= threshold)
         if deactivate:
             updated = replace(updated, active=False)
         channels = tuple(updated if c.number == current.number else c for c in self.settings.channels)
@@ -1124,6 +1151,9 @@ class Window(QMainWindow):
                 playback_log.warning('direct URL auth retries exhausted channel=%d retries=%d',
                                      channel.number, self.direct_auth_retries)
             self.clear_direct_auth_retry()
+            if (self.timeline is None and channel is not None and channel == self.loading_channel
+                    and channel.type == 'url'):
+                start_network_diagnostics(channel.number, channel.source)
             if self.timeline is not None and self.virtual_channel == channel:
                 self.virtual_failures += 1
                 if self.virtual_failures < 3:
@@ -1529,8 +1559,16 @@ class Window(QMainWindow):
         finally:
             self.setup_open = False
             observations, self.deferred_availability = self.deferred_availability, []
-            for channel, live, observed_day in observations:
-                self.observe_channel(channel, live, observed_day)
+            # Keep offline dates, but don't deactivate a channel that recovered before Setup closed.
+            recovered = set()
+            replay = []
+            for channel, live, observed_day in reversed(observations):
+                identity = (channel.number, channel.type, channel.source, channel.shuffle_seed)
+                if live:
+                    recovered.add(identity)
+                replay.append((channel, live, observed_day, identity not in recovered))
+            for channel, live, observed_day, allow_deactivation in reversed(replay):
+                self.observe_channel(channel, live, observed_day, allow_deactivation=allow_deactivation)
             if self.restart_requested:
                 QTimer.singleShot(0, self, self.close_for_restart)
 

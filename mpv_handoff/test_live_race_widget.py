@@ -19,7 +19,6 @@ from PySide6.QtWidgets import QApplication
 
 from mpv_handoff import video
 
-
 REAL_PLAYER = video.Player
 
 
@@ -28,6 +27,7 @@ class FakePlayer:
 
     def __init__(self, source, audio, frame_size, *, start_offset=0, loop=False,
                  volume=100, youtube_max_height=0, transport='direct'):
+        self.socket: socket.socket
         self.source, self.transport = source, transport
         self.youtube_max_height = youtube_max_height
         self.process = SimpleNamespace(pid=1000 + len(self.instances))
@@ -62,7 +62,7 @@ class FakePlayer:
         self.killed = True
         return True
 
-    def exited(self):
+    def exited(self) -> bool:
         return False
 
     def reap(self):
@@ -136,6 +136,19 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.assertIs(self.widget.current, winner)
         self.assertEqual(self.widget.status[0], 'loaded')
 
+    def test_timeout_logs_queued_candidate_error(self):
+        players = self.start()
+        players['direct'].emit('error', error_kind='end_file', mpv_reason=4, mpv_error=-13, detail='secret')
+        self.now += 60
+        with self.assertLogs('zaptux.audio', level='WARNING') as captured:
+            self.tick()
+        failures = [r for r in captured.records if getattr(r, 'category', None) == 'timeout'
+                    and getattr(r, 'error_kind', None) == 'end_file']
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(tuple(failures[0].__dict__[key] for key in ('role', 'mpv_reason', 'mpv_error')),
+                         ('candidate', 4, -13))
+        self.assertNotIn('secret', repr([r.__dict__ for r in captured.records]))
+
     def test_exited_candidate_drains_bounded_batches_before_failure(self):
         players = self.start()
         player = players['direct']
@@ -144,7 +157,7 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.addCleanup(child.close)
         parent.setblocking(False)
         player.socket = parent
-        player.events = lambda: REAL_PLAYER.events(player)
+        player.events = lambda: REAL_PLAYER.events(cast(video.Player, player))
         player.exited = lambda: True
         for _ in range(128):
             child.send(json.dumps({'kind': 'volume_ack', 'volume': '100'}).encode())
@@ -165,7 +178,7 @@ class LiveRaceWidgetTests(unittest.TestCase):
         self.addCleanup(child.close)
         parent.setblocking(False)
         player.socket = parent
-        player.events = lambda: REAL_PLAYER.events(player)
+        player.events = lambda: REAL_PLAYER.events(cast(video.Player, player))
         for event in ([{'kind': 'loaded', 'mute': 'yes'}, {'kind': 'frame'}]
                       + [{'kind': 'volume_ack', 'volume': '100'}] * 62
                       + [{'kind': 'error', 'detail': 'later failure'}]):
@@ -197,10 +210,10 @@ class LiveRaceWidgetTests(unittest.TestCase):
         exited = [False]
         player.exited = lambda: exited[0]
         def events():
-            yield from REAL_PLAYER.events(player)
+            yield from REAL_PLAYER.events(cast(video.Player, player))
             child.send(json.dumps({'kind': 'error', 'detail': 'raced candidate'}).encode())
             exited[0] = True
-            player.events = lambda: REAL_PLAYER.events(player)
+            player.events = lambda: REAL_PLAYER.events(cast(video.Player, player))
         player.events = events
         self.tick()
         self.assertIn('direct', self.widget.race_players)

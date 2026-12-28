@@ -18,7 +18,7 @@ from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from mpv_handoff.diagnostics import classify_extractor_log
+from mpv_handoff.diagnostics import classify_extractor_log, classify_playback_log
 from mpv_handoff.frame_config import FRAME_HEADER, FRAME_STORAGE, frame_dimensions
 from mpv_handoff.streamlink_producer import Producer
 from prototype.mpv_binding import (
@@ -151,6 +151,7 @@ class Core(Mpv):
         if event.event_id == 2 and event.data:
             message = C.cast(event.data, C.POINTER(LogMessage)).contents
             result['extractor_class'] = classify_extractor_log(message.prefix, message.text)
+            result['playback_log_class'] = classify_playback_log(message.prefix, message.text)
         elif event.event_id == 22 and event.data:
             prop = C.cast(event.data, C.POINTER(EventProperty)).contents
             if prop.name == b'paused-for-cache':
@@ -536,18 +537,21 @@ def run(fd, frame_fd):
         volume_reply = None
 
         extractor_classes = set()
+        playback_log_classes = set()
         loaded = False
         native_ready_sent = False
 
         def report_classification(event):
-            classification = event.get('extractor_class')
-            if classification and classification not in extractor_classes:
-                try:
-                    send('extractor_diagnostic', classification=classification)
-                except BlockingIOError:
-                    pass  # Diagnostics must not interrupt playback.
-                else:
-                    extractor_classes.add(classification)
+            for field, kind, seen in (('extractor_class', 'extractor_diagnostic', extractor_classes),
+                                      ('playback_log_class', 'playback_log_diagnostic', playback_log_classes)):
+                classification = event.get(field)
+                if classification and classification not in seen:
+                    try:
+                        send(kind, classification=classification)
+                    except BlockingIOError:
+                        pass  # Existing extractor diagnostics remain best effort.
+                    else:
+                        seen.add(classification)
 
         while True:
             delivery.flush()
@@ -630,7 +634,7 @@ def run(fd, frame_fd):
     except (MpvError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         terminal = True
         try:
-            values = {'detail': str(exc)}
+            values: dict[str, str | int] = {'detail': str(exc)}
             if native_stage is not None:
                 values['native_stage'] = native_stage
                 match = re.fullmatch(r'X11 request failed \(error (\d{1,3})\)', str(exc))

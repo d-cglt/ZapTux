@@ -5,11 +5,10 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-
+from typing import cast
 from unittest.mock import patch
 
 from mpv_handoff import host_graphics as graphics
-
 
 ELF = b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\x00\x3e\x00'
 
@@ -58,7 +57,7 @@ class HostGraphicsTests(unittest.TestCase):
             self.assertIsNone(graphics.prepare_host_graphics())
             self.assertIsNone(graphics.prepare_host_graphics(requested=True))
             self.assertIsNone(graphics.prepare_host_graphics(packaged_native_worker=True))
-            self.assertIsNone(graphics.prepare_host_graphics(requested=1, packaged_native_worker=True))
+            self.assertIsNone(graphics.prepare_host_graphics(requested=cast(bool, 1), packaged_native_worker=True))
             with patch.object(graphics.platform, 'machine', return_value='aarch64'):
                 self.assertIsNone(self.prepare())
             with patch.object(graphics.sys, 'platform', 'win32'):
@@ -70,6 +69,7 @@ class HostGraphicsTests(unittest.TestCase):
             before = dict(os.environ)
             owner = self.prepare()
             self.assertIsNotNone(owner)
+            assert owner is not None
             with owner:
                 directory = Path(owner.path)
                 self.assertEqual(directory.parent, Path('/tmp'))
@@ -126,9 +126,9 @@ class HostGraphicsTests(unittest.TestCase):
     def test_context_cleans_up_on_exception(self):
         owner = self.prepare()
         self.assertIsNotNone(owner)
-        with self.assertRaisesRegex(RuntimeError, 'worker failed'):
-            with owner:
-                raise RuntimeError('worker failed')
+        assert owner is not None
+        with self.assertRaisesRegex(RuntimeError, 'worker failed'), owner:
+            raise RuntimeError('worker failed')
         self.assertFalse(Path(owner.path).exists())
 
     def test_partial_creation_failure_cleans_directory(self):

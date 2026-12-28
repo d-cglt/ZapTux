@@ -15,6 +15,12 @@ class _XcbError(C.Structure):
     _fields_ = [('response_type', C.c_uint8), ('error_code', C.c_uint8)]
 
 
+class X11RequestError(OSError):
+    def __init__(self, code):
+        super().__init__(f'X11 window operation failed (error {code})')
+        self.code = code
+
+
 class _Rectangle(C.Structure):
     _fields_ = [('x', C.c_int16), ('y', C.c_int16),
                 ('width', C.c_uint16), ('height', C.c_uint16)]
@@ -70,8 +76,11 @@ class X11Native:
     def _checked(self, cookie):
         error = self._check(self.connection, cookie)
         if error:
+            code = C.cast(error, C.POINTER(_XcbError)).contents.error_code
             self._free(error)
-            raise OSError('X11 window operation failed')
+            if self._error(self.connection):
+                raise OSError('X11 connection failed')
+            raise X11RequestError(code)
         if self._error(self.connection):
             raise OSError('X11 connection failed')
 
@@ -108,7 +117,11 @@ class X11Native:
         self._checked(self._configure(self.connection, window, 0x40, values))
 
     def hide(self, window):
-        self._checked(self._unmap(self.connection, window))
+        try:
+            self._checked(self._unmap(self.connection, window))
+        except X11RequestError as exc:
+            if exc.code != 3:  # The worker may already have destroyed its window.
+                raise
 
     def _load_shape(self):
         if self._shape_lib is not None:

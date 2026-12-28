@@ -1,6 +1,7 @@
 """Exercise the packaged interpreter, Qt, libmpv, and external executables."""
 import ctypes.util
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -33,9 +34,10 @@ def check_python_imports():
 
 
 def check_ejs_scripts():
-    import yt_dlp_ejs
     from yt_dlp.extractor.youtube.jsc._builtin import vendor
-    from yt_dlp_ejs.yt import solver
+
+    yt_dlp_ejs = importlib.import_module('yt_dlp_ejs')
+    solver = importlib.import_module('yt_dlp_ejs.yt.solver')
 
     if yt_dlp_ejs.version != vendor.VERSION:
         raise RuntimeError('bundled EJS version does not match yt-dlp')

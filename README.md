@@ -86,4 +86,6 @@ The **Playback diagnostics** checkbox in Setup → Options shows the actual curr
 
 ZapTux's own code is MIT licensed; see [LICENSE](LICENSE). Third-party components have their own licenses. A license statement here is not distribution clearance: review the actual bundled dependencies, notices, source obligations and asset terms for each build before sharing it.
 
+The 0.0.3 AppImage includes mpv 0.36.0 and its license notices. Its [upstream source](https://github.com/mpv-player/mpv/tree/v0.36.0), ZapTux's [0.0.3 build recipe](https://github.com/d-cglt/ZapTux/blob/0.0.3/packaging/build-ubuntu-2204.sh), and [input hashes](https://github.com/d-cglt/ZapTux/blob/0.0.3/packaging/ubuntu-2204-inputs.sha256) are available online. The broader corresponding-source and dependency review remains open; see [packaging/SOURCE-REVIEW.md](packaging/SOURCE-REVIEW.md).
+
 For component documentation and test commands, see [app/README.md](app/README.md), [virtual_tv/README.md](virtual_tv/README.md), and [ROADMAP.md](ROADMAP.md). The separate [rendering prototype](prototype/) and [isolation experiment](isolation/README.md) are development experiments, not the current app backend.

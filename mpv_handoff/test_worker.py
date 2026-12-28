@@ -125,6 +125,51 @@ class ExtractorLogTests(unittest.TestCase):
                 self.assertNotIn('password', repr(result))
 
 
+class PlaybackLogTests(unittest.TestCase):
+    def test_fixed_labels_prefixes_bounds_and_privacy(self):
+        samples = (
+            (b'ffmpeg/http', b'HTTP error 403 Forbidden', 'http_403'),
+            (b'ffmpeg', b'HTTP 404 Not Found', 'http_404'),
+            (b'ytdl_hook', b'HTTP Error 429', 'http_429'),
+            (b'ffmpeg/http', b'HTTP error 503 Service Unavailable', 'http_5xx'),
+            (b'ffmpeg/http', b'Server returned 403 Forbidden (access denied)', 'http_403'),
+            (b'ffmpeg/tcp', b'Connection refused', 'connection_refused'),
+            (b'ffmpeg/tcp', b'Connection timed out', 'connection_timed_out'),
+            (b'ffmpeg/tcp', b'Failed to resolve hostname', 'dns_error'),
+            (b'ffmpeg/tls', b'Certificate verification failed', 'tls_error'),
+            (b'ytdl_hook', b'Unable to extract player', 'extraction_error'),
+        )
+        secret = b' https://user:password@example.invalid/?token=secret'
+        for prefix, text, expected in samples:
+            with self.subTest(expected=expected):
+                message = worker.LogMessage(prefix, b'error', text + secret, 20)
+                event = worker.Event(2, 0, 0, worker.C.cast(worker.C.pointer(message), worker.C.c_void_p))
+                core = worker.Core.__new__(worker.Core)
+                core.handle = 1
+                core._wait_event = Mock(return_value=worker.C.pointer(event))
+                result = core.poll_event()
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertEqual(result['playback_log_class'], expected)
+                self.assertNotIn('secret', repr(result))
+                self.assertNotIn('password', repr(result))
+        for prefix, text in ((b'other', b'HTTP 403'), (b'ffmpeg/http', b'HTTP 4030'),
+                             (b'ffmpeg', b'unable to extract'), (b'ffmpeg', b'x' * 16384 + b' HTTP 403'),
+                             (None, b'HTTP 403'), (b'ffmpeg', None)):
+            with self.subTest(prefix=prefix, text=text):
+                self.assertIsNone(worker.classify_playback_log(prefix, text))
+
+    def test_diagnostics_are_optional_when_socket_is_blocked(self):
+        sock = Mock()
+        sock.send.side_effect = [BlockingIOError(), None]
+        delivery = worker.EventDelivery(sock)
+        with self.assertRaises(BlockingIOError):
+            delivery.send('playback_log_diagnostic', classification='http_403')
+        delivery.send('error', detail='failed')
+        self.assertFalse(delivery.overflow)
+        self.assertEqual(len(delivery.pending), 0)
+
+
 class ErrorEventTests(unittest.TestCase):
     def test_end_file_and_async_codes_are_preserved(self):
         core = Mock()
@@ -153,7 +198,9 @@ class EventDeliveryTests(unittest.TestCase):
     def test_loaded_is_retried_after_backpressure(self):
         class Socket:
             blocked = True
-            packets = []
+
+            def __init__(self):
+                self.packets = []
 
             def send(self, packet):
                 if self.blocked:
@@ -322,11 +369,11 @@ class EventDeliveryTests(unittest.TestCase):
                 blocked = threading.Event()
                 can_send = threading.Event()
                 class GatedSocket:
-                    def __init__(self, *, fileno):
-                        self.socket = real_socket(fileno=fileno)
+                    def __init__(self, *, fileno, socket_factory=real_socket):
+                        self.socket = socket_factory(fileno=fileno)
                     def __getattr__(self, name):
                         return getattr(self.socket, name)
-                    def send(self, packet):
+                    def send(self, packet, can_send=can_send, blocked=blocked):
                         if not can_send.is_set():
                             blocked.set()
                             raise BlockingIOError()

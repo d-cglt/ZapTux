@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import unittest
+from typing import cast
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -59,7 +60,7 @@ class NativeControllerTests(unittest.TestCase):
     def launch(self):
         self.widget.load_file('test')
         self.tick()
-        return FakePlayer.instances[-1]
+        return cast(NativePlayer, FakePlayer.instances[-1])
 
     def ready(self, player, window):
         player.emit('native_ready')
@@ -110,7 +111,7 @@ class NativeControllerTests(unittest.TestCase):
                 self.widget._diagnose_failure('worker_error', event={'native_stage': stage, 'x11_error': error,
                                                                      'detail': 'secret-source'})
             record = logs.records[0]
-            self.assertEqual((record.native_stage, record.x11_error), expected)
+            self.assertEqual((record.__dict__['native_stage'], record.__dict__['x11_error']), expected)
             self.assertNotIn('secret-source', record.getMessage())
 
     def test_native_race_and_cancel_hide_candidates(self):
@@ -161,9 +162,8 @@ class X11HelperTests(unittest.TestCase):
         x._free = Mock()
         for code in (3, 10):
             error = _XcbError(0, code)
-            def reply(connection, cookie, error_out):
+            def reply(connection, cookie, error_out, error=error):
                 C.cast(error_out, C.POINTER(C.c_void_p))[0] = C.cast(C.pointer(error), C.c_void_p).value
-                return None
             x._attributes_reply = reply
             if code == 3:
                 self.assertFalse(x.window_exists(5))
@@ -197,11 +197,30 @@ class X11HelperTests(unittest.TestCase):
     def test_checked_x_error_is_freed_and_raised(self):
         x = X11Native.__new__(X11Native)
         x.connection = 1
-        x._check = Mock(return_value=123)
+        error = _XcbError(0, 10)
+        pointer = C.cast(C.pointer(error), C.c_void_p).value
+        x._check = Mock(return_value=pointer)
         x._free = Mock()
-        with self.assertRaises(OSError):
+        x._error = Mock(return_value=0)
+        with self.assertRaisesRegex(OSError, 'error 10'):
             x._checked('cookie')
-        x._free.assert_called_once_with(123)
+        x._free.assert_called_once_with(pointer)
+
+    def test_hide_ignores_only_destroyed_window(self):
+        x = X11Native.__new__(X11Native)
+        x.connection = 1
+        x._unmap = Mock(return_value='cookie')
+        x._free = Mock()
+        x._error = Mock(return_value=0)
+        for code in (3, 10):
+            with self.subTest(code=code):
+                error = _XcbError(0, code)
+                x._check = Mock(return_value=C.cast(C.pointer(error), C.c_void_p).value)
+                if code == 3:
+                    x.hide(5)
+                else:
+                    with self.assertRaisesRegex(OSError, 'error 10'):
+                        x.hide(5)
 
 
 class NativeOptInTests(unittest.TestCase):

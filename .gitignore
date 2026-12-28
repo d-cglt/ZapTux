@@ -15,6 +15,9 @@ venv/
 .env.*
 !.env.example
 
+# Private development notes
+/.private-dev/
+
 # Local agent instructions and conversation handoff
 /AGENTS.md
 /CHECKPOINT.md

@@ -120,6 +120,65 @@ class OfflineCounterTests(app_test_support.AppTestCase):
         self.assertEqual(self.metadata(), (1, '2024-03-01'))
         self.assertEqual(self.w.deferred_availability, [])
 
+    def test_setup_recovered_channel_is_not_deactivated_or_switched(self):
+        self.w.persist(replace(self.w.settings, auto_remove_after=1))
+        with patch('main.SetupDialog') as dialog:
+            def observe_during_dialog():
+                self.w.observe_channel(self.one, False, '2024-03-01')
+                self.w.observe_channel(self.one, True, '2024-03-01')
+                return QDialog.DialogCode.Rejected
+            dialog.return_value.exec.side_effect = observe_during_dialog
+            self.w.open_setup()
+        self.app.processEvents()
+        saved = self.store.load()
+        self.assertTrue(saved.channels[0].active)
+        self.assertEqual((saved.channels[0].offline_count, saved.channels[0].offline_last_date), (0, '2024-03-01'))
+        self.assertEqual((saved.last_channel, self.w.selected), (1, 1))
+
+    def test_setup_later_offline_observation_still_deactivates(self):
+        self.w.persist(replace(self.w.settings, auto_remove_after=1))
+        with patch('main.SetupDialog') as dialog:
+            def observe_during_dialog():
+                self.w.observe_channel(self.one, False, '2024-03-01')
+                self.w.observe_channel(self.one, True, '2024-03-01')
+                self.w.observe_channel(self.one, False, '2024-03-02')
+                return QDialog.DialogCode.Rejected
+            dialog.return_value.exec.side_effect = observe_during_dialog
+            self.w.open_setup()
+        self.app.processEvents()
+        saved = self.store.load()
+        self.assertFalse(saved.channels[0].active)
+        self.assertEqual(saved.channels[0].offline_count, 1)
+        self.assertEqual((saved.last_channel, self.w.selected), (2, 2))
+
+    def test_setup_other_channel_recovery_does_not_prevent_deactivation(self):
+        self.w.persist(replace(self.w.settings, auto_remove_after=1))
+        with patch('main.SetupDialog') as dialog:
+            def observe_during_dialog():
+                self.w.observe_channel(self.one, False, '2024-03-01')
+                self.w.observe_channel(self.two, True, '2024-03-01')
+                return QDialog.DialogCode.Rejected
+            dialog.return_value.exec.side_effect = observe_during_dialog
+            self.w.open_setup()
+        self.app.processEvents()
+        saved = self.store.load()
+        self.assertFalse(saved.channels[0].active)
+        self.assertEqual((saved.last_channel, self.w.selected), (2, 2))
+
+    def test_setup_live_observation_does_not_reactivate_inactive_channel(self):
+        inactive = replace(self.one, active=False, offline_count=1)
+        self.w.persist(replace(self.w.settings, channels=(inactive, self.two), auto_remove_after=1))
+        with patch('main.SetupDialog') as dialog:
+            def observe_during_dialog():
+                self.w.observe_channel(inactive, False, '2024-03-01')
+                self.w.observe_channel(inactive, True, '2024-03-01')
+                return QDialog.DialogCode.Rejected
+            dialog.return_value.exec.side_effect = observe_during_dialog
+            self.w.open_setup()
+        saved = self.store.load().channels[0]
+        self.assertFalse(saved.active)
+        self.assertEqual(saved.offline_count, 0)
+
     def test_setup_save_revalidates_queued_observation_against_source(self):
         for change_source in (False, True):
             with self.subTest(change_source=change_source):

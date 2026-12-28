@@ -4,9 +4,7 @@ from dataclasses import asdict
 from unittest.mock import patch
 
 from main import AppVideoWidget
-from PySide6.QtWidgets import QApplication, QWidget
-
-from PySide6.QtWidgets import QDialog, QLabel
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from app import app_test_support
 from channels import Channel, Settings
@@ -100,6 +98,7 @@ class RenderIntegrationTests(app_test_support.AppTestCase):
         import os
         from dataclasses import replace
         from pathlib import Path
+
         from main import Window
         from PySide6.QtGui import QGuiApplication
 
@@ -148,7 +147,7 @@ class RenderIntegrationTests(app_test_support.AppTestCase):
                 self.assertTrue(window.video.overlay_unavailable)
                 self.assertEqual(window.video.render_mode, mode)
         widget = AppVideoWidget()
-        widget.overlay_unavailable = True
+        widget.overlay_unavailable = True  # type: ignore[attr-defined]
         for mode in ('auto', 'hardware'):
             with self.assertRaisesRegex(RuntimeError, 'overlay unavailable'):
                 widget._player_render_options(mode)
@@ -163,13 +162,14 @@ class RenderIntegrationTests(app_test_support.AppTestCase):
         with patch.object(video, 'Player', FallbackPlayer):
             widget = AppVideoWidget(audio='null', max_processes=3, frame_size=(640, 360))
             widget.timer.stop()
-            widget.overlay_unavailable = True
+            widget.overlay_unavailable = True  # type: ignore[attr-defined]
             widget.set_render_mode('auto')
             widget.load_file('auto')
             widget._tick()
             self.assertEqual(widget._waiting_mode, 'software')
             widget._tick()
-            self.assertEqual(widget.pending.render_backend, 'software')
+            self.assertIsNotNone(widget.pending)
+            self.assertEqual(widget.pending.render_backend, 'software')  # type: ignore[union-attr, attr-defined]
             widget.set_render_mode('hardware')
             widget.load_file('strict')
             widget._tick()

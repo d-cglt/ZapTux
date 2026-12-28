@@ -3,7 +3,7 @@
 import ctypes as C
 import ctypes.util
 import locale
-import multiprocessing as multiprocessing
+import multiprocessing
 import os
 import queue
 import threading
@@ -91,6 +91,7 @@ def worker(connection, parent, width, height, filename):
     """All X11 and mpv calls occur here, independently of Qt's GUI process."""
     x = None
     handle = None
+    terminate = None
     child = None
     outbox = Outbox(connection)
     try:
@@ -180,7 +181,7 @@ def worker(connection, parent, width, height, filename):
         raise
     finally:
         try:
-            if handle:
+            if handle and terminate is not None:
                 terminate(handle)
         finally:
             try:

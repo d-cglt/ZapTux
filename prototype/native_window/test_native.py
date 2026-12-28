@@ -2,22 +2,21 @@
 
 import ctypes as C
 import hashlib
-import os
 import multiprocessing
+import os
 import subprocess
 import sys
-import threading
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtWidgets import QApplication
-
-from demo import VideoHost
 import native
+from demo import VideoHost
 from native import X11, bind, start_worker, stop_worker
+from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app.hud import Hud
@@ -59,7 +58,7 @@ class WorkerLifecycle(unittest.TestCase):
                 except BlockingIOError:
                     break
             start = time.monotonic()
-            self.assertTrue(stop_worker(process, receiver, timeout=0.1))
+            self.assertTrue(stop_worker(process, receiver, timeout=0.1))  # type: ignore[arg-type]
             self.assertLess(time.monotonic() - start, 1)
         finally:
             receiver.close()
@@ -70,7 +69,7 @@ class WorkerLifecycle(unittest.TestCase):
         process = mock.Mock(exitcode=-9)
         process.is_alive.side_effect = [True, True, False]
         try:
-            self.assertFalse(stop_worker(process, receiver, timeout=0.01))
+            self.assertFalse(stop_worker(process, receiver, timeout=0.01))  # type: ignore[arg-type]
             process.terminate.assert_called_once()
             process.kill.assert_called_once()
             self.assertEqual(sender.recv(), ('close',))
@@ -84,9 +83,9 @@ class WorkerLifecycle(unittest.TestCase):
         context.Pipe.return_value = (receiver, sender)
         context.Process.return_value.start.side_effect = RuntimeError('start failed')
         with tempfile.NamedTemporaryFile() as video, \
-             mock.patch.object(native.multiprocessing, 'get_context', return_value=context):
-            with self.assertRaisesRegex(RuntimeError, 'start failed'):
-                start_worker(1, 1, 1, video.name)
+             mock.patch.object(native.multiprocessing, 'get_context', return_value=context), \
+             self.assertRaisesRegex(RuntimeError, 'start failed'):
+            start_worker(1, 1, 1, video.name)
         receiver.close.assert_called_once()
         sender.close.assert_called_once()
 
@@ -133,9 +132,9 @@ class WorkerLifecycle(unittest.TestCase):
         x.close.assert_called_once()
 
     def test_missing_x11_library_is_reported(self):
-        with mock.patch.object(native.ctypes.util, 'find_library', return_value=None):
-            with self.assertRaisesRegex(RuntimeError, 'X11 library not found'):
-                X11()
+        with mock.patch.object(native.ctypes.util, 'find_library', return_value=None), \
+             self.assertRaisesRegex(RuntimeError, 'X11 library not found'):
+            X11()
 
 
 class Validation(unittest.TestCase):
@@ -279,6 +278,7 @@ class Validation(unittest.TestCase):
             self.assertTrue(hud.isVisible())
             info = next((m for m in messages if m['type'] == 'window'), None)
             self.assertIsNotNone(info, repr(messages[-10:]))
+            assert info is not None
             x = X11()
             self.addCleanup(x.close, x.display)
             p, w, i = C.c_void_p, C.c_ulong, C.c_int
@@ -303,7 +303,7 @@ class Validation(unittest.TestCase):
                             "testsrc2=size=320x180:rate=15", "-t", "8", "-c:v", "mpeg4", "-y", video],
                            check=True, timeout=20)
             app = QApplication.instance() or QApplication([])
-            self.assertEqual(app.platformName(), "xcb")
+            self.assertEqual(QApplication.platformName(), "xcb")
             host = VideoHost(video)
             host.resize(400, 240)
             host.show()

@@ -3,14 +3,18 @@ import json
 import os
 import socket
 import unittest
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtWidgets import QApplication
 
 from mpv_handoff import video
-from mpv_handoff.test_live_race_widget import FakePlayer, REAL_PLAYER
+from mpv_handoff.test_live_race_widget import REAL_PLAYER
+from mpv_handoff.test_live_race_widget import FakePlayer as _FakePlayer
 from mpv_handoff.test_render_modes import ModePlayer
+
+FakePlayer: Any = _FakePlayer
 
 
 class FallbackPlayer(ModePlayer):
@@ -33,7 +37,7 @@ class NativeFallbackTests(unittest.TestCase):
         self.platform_patch.start()
         self.addCleanup(self.player_patch.stop)
         self.addCleanup(self.platform_patch.stop)
-        self.widget = video.VideoWidget(audio='null', max_processes=3, frame_size=(640, 360))
+        self.widget: Any = video.VideoWidget(audio='null', max_processes=3, frame_size=(640, 360))
         self.widget.timer.stop()
         self.widget._native_x11 = Mock()
         self.widget._native_parent = 42
@@ -75,7 +79,7 @@ class NativeFallbackTests(unittest.TestCase):
                 self.addCleanup(child.close)
                 parent.setblocking(False)
                 player.socket = parent
-                player.events = lambda: REAL_PLAYER.events(player)
+                player.events = lambda player=player: REAL_PLAYER.events(cast(video.Player, player))
                 player.exited = lambda: True
                 self.widget._native_x11.place.side_effect = OSError('window destroyed')
                 events = ([{'kind': 'native_window', 'window': 100}]
@@ -104,7 +108,7 @@ class NativeFallbackTests(unittest.TestCase):
         self.addCleanup(child.close)
         parent.setblocking(False)
         player.socket = parent
-        player.events = lambda: REAL_PLAYER.events(player)
+        player.events = lambda: REAL_PLAYER.events(cast(video.Player, player))
         self.widget._native_x11.place.side_effect = OSError('window destroyed')
         events = ([{'kind': 'native_window', 'window': 100}, {'kind': 'native_ready'},
                    {'kind': 'loaded', 'mute': 'yes'}]
@@ -156,6 +160,14 @@ class NativeFallbackTests(unittest.TestCase):
         self.widget._native_x11.hide.assert_called_with(100)
         self.assertEqual(self.widget.generation, generation)
 
+    def test_race_fallback_without_options_does_not_retire_players(self):
+        self.widget.load_live_race('race')
+        self.tick()
+        players = list(FakePlayer.instances)
+        self.widget.race_options = None
+        self.assertFalse(self.widget._fallback_race())
+        self.assertTrue(all(not player.retiring for player in players))
+
     def test_race_fallback_retires_both_and_cancellation_blocks_restart(self):
         generation = self.widget.load_live_race('race')
         self.tick()
@@ -201,7 +213,7 @@ class NativeFallbackTests(unittest.TestCase):
     def test_race_relaunch_respects_capacity_and_preserves_mode(self):
         self.widget.load_live_race('race')
         self.tick()
-        first, second = FakePlayer.instances
+        first, _second = FakePlayer.instances
         first.emit('error', native_stage='create_window')
         self.tick()
         self.widget.set_render_mode('hardware')
@@ -291,8 +303,10 @@ class NativeFallbackTests(unittest.TestCase):
         self.widget.show()
         for explicit in (False, True):
             with self.subTest(explicit=explicit):
-                options = {'frame_size': (640, 360)} if explicit else {}
-                self.widget.load_file('auto', **options)
+                if explicit:
+                    self.widget.load_file('auto', frame_size=(640, 360))
+                else:
+                    self.widget.load_file('auto')
                 self.tick()
                 native = self.widget.pending
                 native.emit('error', native_stage='create_window')
@@ -317,8 +331,10 @@ class NativeFallbackTests(unittest.TestCase):
         self.widget.show()
         for explicit in (False, True):
             with self.subTest(explicit=explicit):
-                options = {'frame_size': (640, 360)} if explicit else {}
-                self.widget.load_live_race('race', **options)
+                if explicit:
+                    self.widget.load_live_race('race', frame_size=(640, 360))
+                else:
+                    self.widget.load_live_race('race')
                 self.tick()
                 first, second = FakePlayer.instances[-2:]
                 first.emit('error', native_stage='create_window')

@@ -24,7 +24,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QRegion
 from PySide6.QtWidgets import QWidget
 
 if __package__:
-    from .diagnostics import EXTRACTOR_CLASSES
+    from .diagnostics import EXTRACTOR_CLASSES, PLAYBACK_LOG_CLASSES
     from .frame_config import (
         DEFAULT_FRAME_SIZE,
         FRAME_HEADER,
@@ -37,7 +37,7 @@ if __package__:
     from .live_race import LiveRace
     from .x11_native import X11Native
 else:
-    from diagnostics import EXTRACTOR_CLASSES
+    from diagnostics import EXTRACTOR_CLASSES, PLAYBACK_LOG_CLASSES
     from frame_config import (
         DEFAULT_FRAME_SIZE,
         FRAME_HEADER,
@@ -756,7 +756,7 @@ class VideoWidget(QWidget):
         return True
 
     def _fallback_race(self):
-        if self._race_mode != 'auto' or self.race is None or self.phase != 'race':
+        if self._race_mode != 'auto' or self.race is None or self.race_options is None or self.phase != 'race':
             return False
         options, deadline = self.race_options, self.race_deadline
         self._clear_race('native_fallback')
@@ -796,7 +796,8 @@ class VideoWidget(QWidget):
                     self.race_started.add(name)
                 else:
                     continue
-                self._race_fail(name, attempt, now, 'timeout', None, 'timeout', player)
+                event = self._drain_timeout_hints(player, 'candidate', name) if player is not None else None
+                self._race_fail(name, attempt, now, 'timeout', None, 'timeout', player, event)
         if race.state == 'active' and not self.restore_after and not self.restore_player:
             path, _, size, height = race_options
             for name in race.CANDIDATES:
@@ -857,6 +858,8 @@ class VideoWidget(QWidget):
                                         extra={'extractor_class': classification, 'role': 'candidate',
                                                'transport': name, 'generation': self.generation,
                                                'worker_pid': player.process.pid})
+                    elif kind == 'playback_log_diagnostic':
+                        self._log_playback_hint(player, event, 'candidate', name)
                     elif kind == 'error':
                         if _native_fallback_error(player, event) and self._race_mode == 'auto':
                             self._diagnose_failure('worker_error', player=player, event=event)
@@ -1076,6 +1079,36 @@ class VideoWidget(QWidget):
         self.generation += 1
         self.update()
 
+    def _log_playback_hint(self, player, event, role, transport=None):
+        classification = event.get('classification')
+        if isinstance(classification, str) and classification in PLAYBACK_LOG_CLASSES:
+            log.warning('mpv log hint classification=%s role=%s transport=%s generation=%d',
+                        classification, role, transport, self.generation,
+                        extra={'playback_log_class': classification, 'role': role,
+                               'transport': transport, 'generation': self.generation,
+                               'worker_pid': player.process.pid})
+
+    def _drain_timeout_hints(self, player, role, transport=None):
+        # Preserve the deadline while giving already queued hints one bounded drain.
+        error_event = None
+        try:
+            for event in player.events():
+                if event.get('kind') == 'error' and error_event is None:
+                    error_event = event
+                elif event.get('kind') == 'playback_log_diagnostic':
+                    self._log_playback_hint(player, event, role, transport)
+                elif event.get('kind') == 'extractor_diagnostic':
+                    classification = event.get('classification')
+                    if isinstance(classification, str) and classification in EXTRACTOR_CLASSES:
+                        log.warning('extractor log hint classification=%s role=%s transport=%s generation=%d',
+                                    classification, role, transport, self.generation,
+                                    extra={'extractor_class': classification, 'role': role,
+                                           'transport': transport, 'generation': self.generation,
+                                           'worker_pid': player.process.pid})
+        except (OSError, ValueError, KeyError):
+            pass
+        return error_event
+
     def _diagnose_failure(self, category, *, player=None, event=None):
         phase = self.phase or 'playing'
         if self.waiting is not None:
@@ -1194,7 +1227,9 @@ class VideoWidget(QWidget):
                 self.shutdown_finished.emit()
             return
         if self.phase and self.phase != 'race' and time.monotonic() >= self.deadline:
-            self._fail('timeout', category='timeout')
+            player = self.pending
+            event = self._drain_timeout_hints(player, 'pending') if player is not None else None
+            self._fail('timeout', category='timeout', player=player, event=event)
         if self.restore_player is not None and self.restore_player is not self.current:
             self.restore_player = None
         if self.waiting is not None and not self.restore_after and not self.restore_player and len(self.retired) + bool(self.current) < self.max_processes:
@@ -1272,6 +1307,9 @@ class VideoWidget(QWidget):
                                         classification, role, self.generation,
                                         extra={'extractor_class': classification, 'role': role,
                                                'generation': self.generation, 'worker_pid': player.process.pid})
+                    elif kind == 'playback_log_diagnostic':
+                        role = 'pending' if player is self.pending else 'current'
+                        self._log_playback_hint(player, event, role)
                     elif kind == 'error':
                         if player is self.pending:
                             if (_native_fallback_error(player, event)

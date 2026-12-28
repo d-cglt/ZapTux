@@ -22,7 +22,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-
 _LIBRARIES = ('libstdc++.so.6', 'libgbm.so.1', 'libwayland-client.so.0')
 _ROOTS = (Path('/lib'), Path('/lib64'), Path('/usr/lib'), Path('/usr/lib64'))
 

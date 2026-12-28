@@ -3,10 +3,9 @@
 import os
 import sys
 
+from native import start_worker, stop_worker
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
-
-from native import start_worker, stop_worker
 
 
 class VideoHost(QWidget):

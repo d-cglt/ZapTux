@@ -8,7 +8,6 @@ from PySide6.QtWidgets import QDialog
 
 from app import app_test_support
 from channels import Channel, ConfigError, Settings
-from virtual_tv.discovery import Media
 
 
 class OptionsIntegrationTests(app_test_support.AppTestCase):
