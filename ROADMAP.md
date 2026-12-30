@@ -21,7 +21,8 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 ## Normal
 
-- [ ] Rebuild and desktop smoke-test the 0.0.4 candidate after the volume-slider fix; visible playback, clean shutdown, hardware and AppImage pointer behavior remain unverified. Third-party source and notice review remains open.
+- [ ] Verify clean process shutdown of the 0.0.4 candidate; the user confirmed normal close, but process cleanup remains unverified.
+- [ ] Complete broader desktop and AppImage pointer smoke-testing of the 0.0.4 candidate; hardware decoding and compatibility remain unverified. The package check passed; isolated playback smoke was inconclusive.
 - [ ] Fix banner and drag-area offsets when the AppImage window moves partly off-screen.
 - [ ] Check software rendering on Ubuntu and collect beta feedback.
 - [ ] Investigate software video freezing in windowed mode while audio continues and Software (low) channel-load failure; reported Hardware playback works.
@@ -54,6 +55,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 ## Finished
 
+- [x] User manually confirmed video and audio, the windowed volume slider, F5 and normal close on the 0.0.4 candidate.
 - [x] Fix volume-slider drags moving the window in source; Qt offscreen regression passed and the user confirmed the source launcher.
 
 - [x] Run offscreen app, mpv handoff, AppImage builder and native prototype test suites; desktop-dependent prototype tests were skipped.

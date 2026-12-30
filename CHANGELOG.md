@@ -1,16 +1,17 @@
 # Changelog
 
-## 0.0.4 (unreleased candidate)
+## 0.0.4 (beta)
 
 - Default new configurations to Hardware rendering and add a Diagnostics tab with channel-load timing and an F5 fresh channel reload.
 - Keep volume-slider gestures from moving the window in windowed mode.
 - Start new YouTube sessions from a random usable video among the first 16 entries, then prepare the program in the background.
 - Check basic connectivity after terminal YouTube virtual-TV failures; the check is advisory and contacts a third-party endpoint.
-- Known limitations include unconfirmed YouTube playback failures, software-rendering issues and incomplete third-party source and notice review. Candidate-specific verification remains necessary.
+- The user confirmed candidate video and audio, the windowed volume slider, F5 and normal close. Clean process shutdown, hardware decoding and broader compatibility remain unverified.
+- Known limitations include unconfirmed YouTube playback failures, software-rendering issues and outstanding third-party source and notice review.
 
 ## 0.0.3 (beta)
 
-Published as the public latest regular release, tag `0.0.3` at commit `1d0b622`, with AppImage asset `zaptux-0.0.3-linux-x86_64.appimage`.
+Published as a public regular release, tag `0.0.3` at commit `1d0b622`, with AppImage asset `zaptux-0.0.3-linux-x86_64.appimage`.
 
 - Add rendering modes: **Auto** attempts native X11 and can fall back to software during startup; **Hardware** requires native X11; **Software** and **Software (low)** use adaptive frame-copy rendering, with the latter capped at 720p. Changes apply to the next load.
 - Improve native video window interaction and rounded corners. Hardware decoding is requested but not guaranteed. Changing always-on-top or borderless settings with native video restarts a source launch; AppImages require a manual restart.
