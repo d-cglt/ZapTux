@@ -25,6 +25,14 @@ def response(status, location=None):
 
 
 class NetworkDiagnosticsTests(unittest.TestCase):
+    def test_connectivity_only_never_probes_source(self):
+        with patch.object(diag.socket, 'create_connection') as connect, patch.object(diag, '_source_probe') as source:
+            self.assertEqual(diag.diagnose_connectivity(), S.CONFIRMED)
+        connect.assert_called_once()
+        source.assert_not_called()
+        with patch.object(diag.socket, 'create_connection', side_effect=OSError('private')):
+            self.assertEqual(diag.diagnose_connectivity(), S.UNKNOWN)
+
     def run_probe(self, outcomes, url=URL):
         opener = MagicMock()
         opener.open.side_effect = outcomes

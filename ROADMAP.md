@@ -16,17 +16,23 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 ## High
 
 - [ ] Complete the essential third-party notice and source review.
-- [ ] Complete mpv corresponding-source and recipient-access review.
+- [ ] Complete mpv corresponding-source and recipient-access review; complete inputs and delivery remain unresolved (see `packaging/SOURCE-REVIEW.md`).
 - [ ] Verify recipient access to the relevant third-party source and notices.
 
 ## Normal
 
+- [ ] Build and smoke-test a local 0.0.4 candidate; third-party source and notice review remains open.
 - [ ] Fix banner and drag-area offsets when the AppImage window moves partly off-screen.
 - [ ] Check software rendering on Ubuntu and collect beta feedback.
+- [ ] Investigate software video freezing in windowed mode while audio continues and Software (low) channel-load failure; reported Hardware playback works.
 - [ ] Validate playback and hardware decoding across desktops and GPUs.
+- [ ] Investigate CH-16 playback failures: fresh first-16 discovery succeeded, but three player loads failed and one produced an authentication-related hint; the 98-second delay remains unexplained.
+- [ ] Verify the YouTube virtual-TV failure internet-only probe and its Diagnostics results on a real network; failure is inconclusive, not proof of no internet.
 - [ ] Check broader online source coverage.
-- [ ] Test Auto fallback and recovery from GPU initialization or runtime failures.
-- [ ] Verify adaptive sizing, diagnostics and buffering with real streams.
+- [ ] Verify software resize and frame integrity during fullscreen/windowed transitions.
+- [ ] Review legacy saved Auto fallback on source playback errors; new configurations default to Hardware.
+- [ ] Verify adaptive sizing, F5 silence and behavior, the visible channel-load log, and buffering with real streams on a desktop; F5 immediately requests a stop of current playback before a fresh reload, unlike smooth channel switches, and worker retirement is asynchronous. The reload and Diagnostics changes are not in the released 0.0.3 AppImage.
+- [ ] Investigate the reported perceived reload during video transitions; its cause is unconfirmed. Normal background playlist preparation remains enabled.
 - [ ] Test the YouTube live race, retries, cancellation and cleanup on a desktop.
 - [ ] Verify TLS trust behavior and Python 3.10 discovery on target desktops.
 - [ ] Verify deferred offline recovery on a desktop.
@@ -59,6 +65,15 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 - [x] Document mpv source and 0.0.3 build links for recipients.
 - [x] Match the public 0.0.3 build recipe and support files to the retained build manifest.
 - [x] Inventory released mpv's direct ELF dependencies and recorded build versions.
+- [x] Check public access to upstream mpv source and tagged build files; record recipient-facing gaps.
+- [x] Add mpv source and build links to the 0.0.3 release description.
+- [x] Identify a public FFmpeg source-package lead from retained Ubuntu records; artifact matching and source verification remain open.
+- [x] Add privacy-safe YouTube random-start request timing and outcome diagnostics to source; focused tests passed.
+- [x] Compare CH-16 whole-playlist random and first-page startup lookups in a bounded AppImage extractor test.
+- [x] Add first-16 random startup for new YouTube sessions in source; focused tests passed.
+- [x] Verify actual parent/worker frame-lock exclusion with a real-worker regression test.
+- [x] Default new configurations to Hardware and remove Auto from the rendering selector in source; desktop verification remains.
+- [x] Add F5 one-shot fresh channel reload and the bounded in-memory channel-load view alongside the file log in source, including staged timings and categorical outcomes; session changes are checkpointed on clean shutdown, and desktop verification remains.
 - [x] Publish 0.0.3 as the latest release with the Ubuntu software-rendering warning and feedback request.
 - [x] Run a bounded tracked-file and Git-history check before going public.
 - [x] Make the repository and 0.0.3 beta public.
@@ -67,6 +82,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 - [x] Check AppImage shutdown on the tested desktop.
 - [x] Check fullscreen, resizing, focus, stacking and fractional-scale corners on the tested desktop.
 - [x] Address jerky fullscreen playback with hardware-assisted rendering and fallback.
+- [x] Add an internet-only `1.1.1.1:443` connectivity probe for terminal YouTube virtual-TV failures, reporting confirmed or inconclusive in Diagnostics; it discloses the client IP and makes no channel request. Real-network verification remains pending.
 - [x] Add a basic internet and HTTP source check after direct URL failures.
 - [x] Check network diagnostics against a local HTTP server.
 - [x] Check diagnostics after a real mpv HTTP failure against a local server.

@@ -48,6 +48,38 @@ class DialogTestCase(unittest.TestCase):
             self.addCleanup(modal.stop)
 
 
+class FullReloadDialogTests(DialogTestCase):
+    def test_standalone_channel_log_is_empty_and_read_only(self):
+        dialog = SetupDialog({})
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.channel_load_log_view.isReadOnly())
+        self.assertEqual(dialog.channel_load_log_view.toPlainText(), '')
+        self.assertFalse(dialog._channel_load_log_timer.isActive())
+
+    def test_legacy_full_reload_option_is_removed_on_save(self):
+        for value in (False, True):
+            with self.subTest(value=value):
+                settings = {'channels': [channel(1)], 'full_reload_channels': value}
+                dialog = SetupDialog(settings)
+                self.addCleanup(dialog.close)
+                self.assertFalse(hasattr(dialog, 'full_reload_channels'))
+                self.assertIsNone(dialog.result_settings())
+                dialog.accept()
+                self.assertNotIn('full_reload_channels', dialog.result_settings())
+                self.assertIs(settings['full_reload_channels'], value)
+
+    def test_channel_log_updates_while_open(self):
+        events = ['first']
+        dialog = SetupDialog({}, channel_load_log_snapshot=lambda: events)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.channel_load_log_view.toPlainText(), 'first')
+        events.append('second')
+        QTest.qWait(300)
+        self.assertEqual(dialog.channel_load_log_view.toPlainText(), 'first\nsecond')
+        dialog.reject()
+        self.assertFalse(dialog._channel_load_log_timer.isActive())
+
+
 class ListIntegrationTests(DialogTestCase):
     def setUp(self):
         super().setUp()

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
+from channels.models import Settings
 from setup_ui.dialog import SetupDialog
 
 APP = QApplication.instance() or QApplication([])
@@ -174,9 +175,10 @@ class OptionsTests(unittest.TestCase):
         self.assertIsNone(dialog.result_settings())
 
     def test_render_mode_choices_migration_and_cancel(self):
-        choices = [("Legacy (keep previous resolution)", None), ("Auto", "auto"), ("Hardware", "hardware"),
-                   ("Software", "software"), ("Software (low)", "software_low")]
-        dialog = SetupDialog({})
+        choices = [("Hardware", "hardware"), ("Software", "software"), ("Software (low)", "software_low")]
+        self.assertEqual(Settings().render_mode, "hardware")
+        dialog = SetupDialog({"render_mode": Settings().render_mode})
+        self.assertEqual(dialog.render_mode.currentData(), "hardware")
         self.assertEqual([(dialog.render_mode.itemText(i), dialog.render_mode.itemData(i))
                           for i in range(dialog.render_mode.count())], choices)
         self.assertIn("next video load", dialog.render_mode.toolTip())
@@ -192,22 +194,28 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(result["render_resolution"], "auto_session")
                 self.assertEqual(settings, {"render_mode": value, "render_resolution": "auto_session"})
         for resolution in ("auto", "auto_session", "720p", "1080p", "1440p", "2160p", "future"):
-            with self.subTest(legacy_resolution=resolution):
-                dialog = SetupDialog({"render_resolution": resolution})
-                self.assertIsNone(dialog.render_mode.currentData())
-                dialog.accept()
-                result = dialog.result_settings()
-                assert result is not None
-                self.assertIsNone(result["render_mode"])
-                self.assertEqual(result["render_resolution"], resolution)
-                dialog = SetupDialog({"render_resolution": resolution})
-                dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("hardware"))
-                dialog.accept()
-                result = dialog.result_settings()
-                assert result is not None
-                self.assertEqual(result["render_mode"], "hardware")
-                self.assertEqual(result["render_resolution"], resolution)
+            for explicit_none in (False, True):
+                with self.subTest(legacy_resolution=resolution, explicit_none=explicit_none):
+                    settings: dict[str, str | None] = {"render_resolution": resolution}
+                    if explicit_none:
+                        settings["render_mode"] = None
+                    dialog = SetupDialog(settings)
+                    self.assertIsNone(dialog.render_mode.currentData())
+                    self.assertEqual(dialog.render_mode.currentText(), "Legacy (keep previous resolution)")
+                    dialog.accept()
+                    result = dialog.result_settings()
+                    assert result is not None
+                    self.assertIsNone(result["render_mode"])
+                    self.assertEqual(result["render_resolution"], resolution)
+                    dialog = SetupDialog(settings)
+                    dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("hardware"))
+                    dialog.accept()
+                    result = dialog.result_settings()
+                    assert result is not None
+                    self.assertEqual(result["render_mode"], "hardware")
+                    self.assertEqual(result["render_resolution"], resolution)
         for value in ("future", "", 720, True, [], {}):
+
             with self.subTest(unknown=value):
                 dialog = SetupDialog({"render_mode": value})
                 self.assertIsNone(dialog.render_mode.currentData())
@@ -216,11 +224,32 @@ class OptionsTests(unittest.TestCase):
                 assert result is not None
                 self.assertEqual(result["render_mode"], value)
                 dialog = SetupDialog({"render_mode": value})
-                dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("auto"))
+                dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("hardware"))
                 dialog.accept()
                 result = dialog.result_settings()
                 assert result is not None
-                self.assertEqual(result["render_mode"], "auto")
+                self.assertEqual(result["render_mode"], "hardware")
+        settings = {"render_mode": "auto", "render_resolution": "auto_session"}
+        dialog = SetupDialog(settings)
+        self.assertEqual(dialog.render_mode.currentData(), "hardware")
+        self.assertEqual(dialog.render_mode.findData("auto"), -1)
+        self.assertIn("does not automatically fall back", dialog.render_mode.toolTip())
+        self.assertTrue(any("Previously saved Auto" in label.text() for label in dialog.findChildren(QLabel)))
+        dialog.accept()
+        result = dialog.result_settings()
+        assert result is not None
+        self.assertEqual(result["render_mode"], "hardware")
+        self.assertEqual(result["render_resolution"], "auto_session")
+        self.assertEqual(settings["render_mode"], "auto")
+        dialog = SetupDialog(settings)
+        dialog.reject()
+        self.assertIsNone(dialog.result_settings())
+        dialog = SetupDialog(settings)
+        dialog.render_mode.setCurrentIndex(dialog.render_mode.findData("software"))
+        dialog.accept()
+        result = dialog.result_settings()
+        assert result is not None
+        self.assertEqual(result["render_mode"], "software")
         dialog = SetupDialog({"render_mode": "future"})
         dialog.render_mode.activated.emit(dialog.render_mode.currentIndex())
         dialog.accept()
@@ -280,8 +309,11 @@ class OptionsTests(unittest.TestCase):
                             if button.text() == "Renumber"]
         self.assertEqual(len(renumber_buttons), 1)
         self.assertFalse(page.isAncestorOf(renumber_buttons[0]))
-        for checkbox in (dialog.borderless_windowed, dialog.always_on_top, dialog.import_shuffle,
-                         dialog.playback_diagnostics):
+        self.assertEqual(tabs.tabText(tabs.indexOf(dialog.diagnostics_tab)), "Diagnostics")
+        self.assertIs(dialog.diagnostics_tab.layout(), dialog.diagnostics_layout)
+        self.assertGreaterEqual(dialog.diagnostics_layout.indexOf(dialog.playback_diagnostics), 0)
+        self.assertFalse(page.isAncestorOf(dialog.playback_diagnostics))
+        for checkbox in (dialog.borderless_windowed, dialog.always_on_top, dialog.import_shuffle):
             _row, role = cast(tuple[int, QFormLayout.ItemRole], options.getWidgetPosition(checkbox))
             self.assertEqual(role, QFormLayout.ItemRole.FieldRole)
         for spinbox in (dialog.auto_remove_after, dialog.offline_check_interval_days):

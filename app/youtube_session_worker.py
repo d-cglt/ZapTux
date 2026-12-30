@@ -7,6 +7,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QThread, Signal
@@ -16,6 +17,7 @@ from virtual_tv.discovery import (
     DiscoveryError,
     Media,
     PlaylistChanged,
+    diagnostic_category,
     youtube_channel_url,
 )
 
@@ -67,6 +69,30 @@ class YouTubeSessionWorker(QThread):
         self._lock = threading.Lock()
         self._loop = self._task = None
         self._cancelled = False
+        self._diagnostics = deque(maxlen=200)
+        self._diagnostics_lock = threading.Lock()
+
+    def _record_diagnostic(self, stage, outcome, elapsed):
+        with self._diagnostics_lock:
+            self._diagnostics.append((stage, outcome, elapsed))
+
+    @contextmanager
+    def _diagnostic_stage(self, stage):
+        started = time.monotonic()
+        outcome = 'success'
+        try:
+            yield
+        except BaseException as exc:
+            outcome = diagnostic_category(exc)
+            raise
+        finally:
+            self._record_diagnostic(stage, outcome, max(0.0, time.monotonic() - started))
+
+    def take_diagnostics(self):
+        with self._diagnostics_lock:
+            events = tuple(self._diagnostics)
+            self._diagnostics.clear()
+        return events
 
     def cancel(self):
         with self._lock:
@@ -86,11 +112,14 @@ class YouTubeSessionWorker(QThread):
             if cancelled:
                 return
             service = Discovery()
+            if self.cursor is None:
+                service.diagnostic_callback = self._record_diagnostic
             source = self.channel.source
             if youtube_channel_url(source) is not None:
                 for attempt in range(MAX_DISCOVERY_ATTEMPTS):
                     try:
-                        source = await service.youtube_channel_playlist(source)
+                        with self._diagnostic_stage('channel_resolution'):
+                            source = await service.youtube_channel_playlist(source)
                         break
                     except DiscoveryError:
                         if self._is_cancelled():
@@ -104,7 +133,8 @@ class YouTubeSessionWorker(QThread):
                 rng = random.Random()
                 for attempt in range(MAX_DISCOVERY_ATTEMPTS):
                     try:
-                        start = await service.youtube_random_start(source, rng)
+                        with self._diagnostic_stage('startup'):
+                            start = await service.youtube_random_start(source, rng)
                         break
                     except DiscoveryError:
                         if self._is_cancelled():
@@ -124,6 +154,7 @@ class YouTubeSessionWorker(QThread):
                                               start.media.duration - start.offset)
                 if self._is_cancelled():
                     return
+                service.diagnostic_callback = None
                 self.session_started.emit(self.generation, start, anchor, cursor)
             elif anchor is None:
                 raise ValueError('anchor_time is required when resuming a session')

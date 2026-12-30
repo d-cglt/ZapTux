@@ -19,7 +19,7 @@ printf '%s\n' 'Experimental build: APT and image provenance are not locked or au
 date -u
 cat /etc/os-release
 # The final publisher uses hard links; fail before downloads and compilation.
-output=/out/zaptux-0.0.3-linux-x86_64.appimage
+output=/out/zaptux-0.0.4-linux-x86_64.appimage
 python3 -I /src/packaging/ubuntu-build-support.py output "$output"
 (cd /inputs && sha256sum -c /src/packaging/ubuntu-2204-inputs.sha256)
 cp /src/packaging/ubuntu-2204-inputs.sha256 /out/input-sha256.txt

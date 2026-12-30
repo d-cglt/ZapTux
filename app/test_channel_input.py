@@ -4,10 +4,12 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QDialog
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog
 
 from app import app_test_support
 from channels import Channel, Settings
+from virtual_tv.discovery import Media
 
 
 class ChannelInputTests(app_test_support.AppTestCase):
@@ -22,6 +24,235 @@ class ChannelInputTests(app_test_support.AppTestCase):
     def send_key(self, window, key, modifiers=Qt.KeyboardModifier.NoModifier, repeat=False):
         event = QKeyEvent(QKeyEvent.Type.KeyPress, key, modifiers, '', repeat, 1)
         window.keyPressEvent(event)
+
+    def test_f5_refreshes_once_then_advances_videos_without_rediscovery(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.time.monotonic', return_value=100) as clock, patch('main.Window.start_pending') as start:
+            window = self.window()
+            window.discovering = True
+            media = (Media('/a', 'a', 10), Media('/b', 'b', 10))
+            window.on_discovery_result(window.discovery_generation, media, None)
+            original = window.timeline
+            start.reset_mock()
+            self.key(window, Qt.Key.Key_F5)
+            self.assertNotIn(channel, window.sessions)
+            self.assertTrue(window.force_next_discovery)
+            start.assert_called_once()
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation, media, None)
+            refreshed = window.timeline
+            self.assertIsNot(refreshed, original)
+            start.reset_mock()
+            loads = len(window.video.loads)
+            with patch.object(window, 'full_reload_current_channel', wraps=window.full_reload_current_channel) as reload:
+                for now in (111, 121, 131):
+                    clock.return_value = now
+                    window.advance_timeline()
+                reload.assert_not_called()
+            start.assert_not_called()
+            self.assertIs(window.timeline, refreshed)
+            transitions = window.video.loads[loads:]
+            self.assertEqual(len(transitions), 3)
+            self.assertNotEqual(transitions[0], transitions[1])
+            self.assertEqual(transitions[0], transitions[2])
+
+    def test_f5_stops_direct_playback_before_loading_and_logs_new_handoff(self):
+        for kind in ('file', 'url'):
+            with self.subTest(kind=kind):
+                channel = Channel(1, 'Direct', kind, '/one' if kind == 'file' else 'https://example.test/live')
+                self.store.save(Settings(False, 1, (channel,)))
+                window = self.window()
+                window.video.handoff.status = ('loaded', None)
+                window.tick()
+                old = window.video.current
+                original_load = window.video.load_file
+                with patch.object(window.video, 'stop', wraps=window.video.stop) as stop, \
+                        patch.object(window.video, 'load_file') as load:
+                    def check_load(*args, **kwargs):
+                        stop.assert_called_once_with()
+                        self.assertIsNone(window.video.current)
+                        self.assertIsNone(window.live_channel)
+                        return original_load(*args, **kwargs)
+
+                    load.side_effect = check_load
+                    self.key(window, Qt.Key.Key_F5)
+                    self.assertIn(old, window.video.handoff.retired)
+                    self.assertEqual(window.video.status[0], 'loading')
+                    self.assertEqual(window.channel_load_attempt[1], 'reload')
+                    self.assertIsNone(window.channel_load_attempt[3])
+                    window.tick()
+                    self.assertIsNotNone(window.channel_load_attempt)
+                    window.video.handoff.status = ('loaded', None)
+                    window.tick()
+                    self.assertIsNone(window.channel_load_attempt)
+                    self.assertTrue(any('trigger=reload status=success' in line for line in window.channel_load_log))
+                window.close()
+
+    def test_f5_discards_paused_virtual_session(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation, (Media('/a', 'a', 10),), None)
+            paused = window.timeline
+            paused.depart()
+            window.timeline = window.virtual_channel = window.timeline_position = None
+            self.key(window, Qt.Key.Key_F5)
+            self.assertNotIn(channel, window.sessions)
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation, (Media('/a', 'a', 10),), None)
+            self.assertIsNot(window.timeline, paused)
+
+    def test_f5_during_discovery_stops_old_player_and_ignores_old_result(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_pending') as start:
+            window = self.window()
+            window.video.handoff.status = ('loaded', None)
+            window.live_player = window.video.current
+            window.live_channel = channel
+            window.discovering = True
+            generation = window.discovery_generation
+            old = window.video.current
+            self.key(window, Qt.Key.Key_F5)
+            self.assertIn(old, window.video.handoff.retired)
+            self.assertIsNone(window.video.current)
+            self.assertIsNone(window.live_player)
+            self.assertIsNone(window.live_channel)
+            self.assertIsNone(window.loading_channel)
+            self.assertGreater(window.discovery_generation, generation)
+            self.assertTrue(window.force_next_discovery)
+            self.assertEqual(window.pending, channel)
+            window.discovering = True
+            window.on_discovery_result(generation, (Media('/old', 'old', 10),), None)
+            self.assertIsNone(window.timeline)
+            start.assert_called()
+
+    def test_normal_channel_change_keeps_current_player(self):
+        window = self.make_window()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        old = window.video.current
+        with patch.object(window.video, 'stop', wraps=window.video.stop) as stop:
+            window.select(12)
+            stop.assert_not_called()
+            self.assertIs(window.video.current, old)
+            self.assertNotIn(old, window.video.handoff.retired)
+            self.assertEqual(window.video.loads[-1], '/twelve')
+
+    def test_f5_ignores_repeat_setup_modal_and_closing(self):
+        window = self.make_window()
+        with patch.object(window, 'full_reload_current_channel') as reload:
+            self.send_key(window, Qt.Key.Key_F5, repeat=True)
+            window.setup_open = True
+            self.key(window, Qt.Key.Key_F5)
+            window.setup_open = False
+            with patch('main.QApplication.activeModalWidget', return_value=object()):
+                self.key(window, Qt.Key.Key_F5)
+            window.closing = True
+            self.key(window, Qt.Key.Key_F5)
+            window.closing = False
+            reload.assert_not_called()
+            self.key(window, Qt.Key.Key_F5)
+            reload.assert_called_once_with()
+
+    def test_f5_delivered_to_playback_menu_and_volume_slider(self):
+        window = self.make_window()
+        window.show()
+        self.app.processEvents()
+        window.open_menu()
+        self.app.processEvents()
+        with patch.object(window, 'full_reload_current_channel') as reload:
+            for target in (window.menu, window.volume_slider):
+                target.setFocus()
+                self.app.processEvents()
+                QTest.keyClick(target, Qt.Key.Key_F5)
+            self.assertEqual(reload.call_count, 2)
+            for target in (window.menu, window.volume_slider):
+                QApplication.sendEvent(target, QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_F5,
+                                                        Qt.KeyboardModifier.NoModifier, '', True, 1))
+            window.setup_open = True
+            QTest.keyClick(window.menu, Qt.Key.Key_F5)
+            window.setup_open = False
+            with patch('main.QApplication.activeModalWidget', return_value=object()):
+                QTest.keyClick(window.volume_slider, Qt.Key.Key_F5)
+            window.closing = True
+            QTest.keyClick(window.menu, Qt.Key.Key_F5)
+            window.closing = False
+            self.assertEqual(reload.call_count, 2)
+        window.menu.hide()
+
+    def test_f5_during_pending_navigation_or_numeric_entry_preserves_selection(self):
+        for kind in ('navigation', 'numeric'):
+            with self.subTest(kind=kind):
+                window = self.make_window()
+                window.show()
+                self.app.processEvents()
+                with patch('main.time.monotonic', return_value=10) as clock:
+                    if kind == 'navigation':
+                        QTest.keyClick(window, Qt.Key.Key_Up)
+                        self.assertEqual(window.navigation_target, 12)
+                        deadline = window.navigation_deadline
+                    else:
+                        QTest.keyClick(window, Qt.Key.Key_1)
+                        QTest.keyClick(window, Qt.Key.Key_2)
+                        self.assertEqual(window.numeric_digits, '12')
+                        deadline = window.numeric_deadline
+                    with patch.object(window, 'full_reload_current_channel', wraps=window.full_reload_current_channel) as reload:
+                        QTest.keyClick(window, Qt.Key.Key_F5)
+                        reload.assert_not_called()
+                        self.assertEqual(window.selected, 1)
+                        self.assertEqual(window.video.loads, ['/one'])
+                        if kind == 'navigation':
+                            self.assertEqual((window.navigation_target, window.navigation_deadline), (12, deadline))
+                        else:
+                            self.assertEqual((window.numeric_digits, window.numeric_deadline), ('12', deadline))
+                            self.assertEqual(window.hud._number_input, '12')
+                        clock.return_value = 11
+                        window.tick()
+                        self.assertEqual(window.selected, 12)
+                        self.assertEqual(window.video.loads, ['/one', '/twelve'])
+                        QTest.keyClick(window, Qt.Key.Key_F5)
+                        reload.assert_called_once_with()
+                        self.assertEqual(window.video.loads, ['/one', '/twelve', '/twelve'])
+                window.close()
+
+    def test_menu_f5_does_not_interrupt_pending_channel_input(self):
+        for kind in ('navigation', 'numeric'):
+            with self.subTest(kind=kind):
+                window = self.make_window()
+                window.show()
+                self.app.processEvents()
+                with patch('main.time.monotonic', return_value=10) as clock:
+                    if kind == 'navigation':
+                        QTest.keyClick(window, Qt.Key.Key_Up)
+                    else:
+                        QTest.keyClick(window, Qt.Key.Key_1)
+                        QTest.keyClick(window, Qt.Key.Key_2)
+                    window.open_menu()
+                    self.app.processEvents()
+                    with patch.object(window, 'full_reload_current_channel') as reload:
+                        QTest.keyClick(window.volume_slider, Qt.Key.Key_F5)
+                        reload.assert_not_called()
+                        self.assertEqual(window.selected, 1)
+                        clock.return_value = 11
+                        window.tick()
+                        self.assertEqual(window.selected, 12)
+                        self.assertEqual(window.video.loads, ['/one', '/twelve'])
+                window.menu.hide()
+                window.close()
+
+    def test_f5_without_playable_current_channel_does_not_select_fallback(self):
+        window = self.make_window()
+        for selected in (None, 23, 24, 99):
+            with self.subTest(selected=selected):
+                window.selected = selected
+                with patch.object(window, 'select') as select:
+                    self.key(window, Qt.Key.Key_F5)
+                    select.assert_not_called()
+                self.assertEqual(window.selected, selected)
 
     def test_numeric_entry_shows_digits_and_restores_banner(self):
         window = self.make_window()

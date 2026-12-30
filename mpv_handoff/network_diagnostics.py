@@ -113,6 +113,9 @@ def _run(url, deadline, results):
         except OSError:
             results.put(DiagnosticResult(Status.UNKNOWN, Status.NOT_CHECKED))
             return
+        if url is None:
+            results.put(DiagnosticResult(Status.CONFIRMED, Status.NOT_CHECKED))
+            return
         results.put(('connectivity', Status.CONFIRMED))
         if deadline - time.monotonic() <= 0:
             return
@@ -137,10 +140,24 @@ def diagnose(url, *, timeout=2.0):
     other responses, and redirect failures. None implies playable media.
     A saturated worker cap yields UNKNOWN/NOT_CHECKED without waiting.
     """
+    if not _valid_url(url):
+        _validate_timeout(timeout)
+        return DiagnosticResult(Status.NOT_CHECKED, Status.INVALID_URL)
+    return _diagnose(url, timeout)
+
+
+def diagnose_connectivity(*, timeout=2.0):
+    """Probe basic TCP connectivity only; UNKNOWN is inconclusive, not offline."""
+    return _diagnose(None, timeout).connectivity
+
+
+def _validate_timeout(timeout):
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 5:
         raise ValueError('timeout must be a finite number in (0, 5]')
-    if not _valid_url(url):
-        return DiagnosticResult(Status.NOT_CHECKED, Status.INVALID_URL)
+
+
+def _diagnose(url, timeout):
+    _validate_timeout(timeout)
     if not _WORKERS.acquire(blocking=False):
         return DiagnosticResult(Status.UNKNOWN, Status.NOT_CHECKED)
     deadline = time.monotonic() + timeout

@@ -57,6 +57,11 @@ class SourceManifestTests(unittest.TestCase):
 
 
 class OutputPreflightTests(unittest.TestCase):
+    def test_ubuntu_builder_default_output_uses_versioned_linux_name(self):
+        script = (HERE / 'build-ubuntu-2204.sh').read_text()
+        output, = (line for line in script.splitlines() if line.startswith('output='))
+        self.assertEqual(output, 'output=/out/zaptux-0.0.4-linux-x86_64.appimage')
+
     def test_preflight_leaves_no_files_and_rejects_dangling_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'candidate.AppImage'

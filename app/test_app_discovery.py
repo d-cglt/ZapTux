@@ -217,14 +217,17 @@ class AppDiscoveryTests(app_test_support.AppTestCase):
         entered, release = threading.Event(), threading.Event()
         async def run(service, *args, **kwargs):
             self.assertIn('--playlist-items', args)
-            index = int(args[args.index('--playlist-items') + 1])
-            seen.append(index)
-            if len(seen) > 2:
+            selection = args[args.index('--playlist-items') + 1]
+            seen.append(selection)
+            if len(seen) > 1:
                 entered.set()
                 while not release.is_set():
                     await asyncio.sleep(.01)
-            return {'playlist_count': 3, 'entries': [{'id': f'video{index}',
-                    'playlist_index': index, 'duration': 1000}]}
+            bounds = selection.split(':')
+            first, last = int(bounds[0]), int(bounds[-1])
+            return {'playlist_count': 20, 'entries': [
+                {'id': f'video{index}', 'playlist_index': index, 'duration': 1000}
+                for index in range(first, min(last, 20) + 1)]}
 
         channel = Channel(1, 'YouTube', 'playlist', 'https://youtube.com/?list=PL')
         self.store.save(Settings(False, 1, (channel,)))
@@ -237,13 +240,14 @@ class AppDiscoveryTests(app_test_support.AppTestCase):
             window = self.window()
             try:
                 self.wait_for(lambda: entered.is_set() and window.timeline is not None)
-                self.assertEqual(seen[:3], [1, 3, 1])
-                self.assertEqual(window.video.loads[-1], 'https://www.youtube.com/watch?v=video3')
+                self.assertEqual(seen[:2], ['1:16', '17'])
+                self.assertEqual(window.video.loads[-1], 'https://www.youtube.com/watch?v=video16')
                 self.assertEqual(window.video.load_options[-1]['start_offset'], 502.5)
-                assert window.timeline is not None
+                assert isinstance(window.timeline, YouTubeSession)
                 position = window.timeline.position(102.5)
                 assert position is not None
-                self.assertEqual(position.media.playlist_index, 3)
+                self.assertEqual(window.timeline.cursor.count, 20)
+                self.assertEqual(position.media.playlist_index, 16)
                 self.assertEqual(position.offset, 502.5)
             finally:
                 release.set()

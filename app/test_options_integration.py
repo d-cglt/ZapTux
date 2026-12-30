@@ -11,6 +11,23 @@ from channels import Channel, ConfigError, Settings
 
 
 class OptionsIntegrationTests(app_test_support.AppTestCase):
+    def test_setup_save_does_not_reload_current_channel(self):
+        self.store.save(self.settings())
+        window = self.window()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        data = asdict(window.settings)
+        data['channels'] = list(data['channels'])
+        data['separators'] = list(data['separators'])
+        with patch('main.SetupDialog') as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.result_settings.return_value = data
+            window.run_setup()
+            dialog.return_value.full_reload_requested.connect.assert_not_called()
+        self.assertEqual(window.video.loads, ['/one'])
+
+
+
     def settings(self, **changes):
         return replace(Settings(False, 1, (Channel(1, 'One', 'file', '/one'),
                                            Channel(2, 'Two', 'file', '/two'),

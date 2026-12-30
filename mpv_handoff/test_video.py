@@ -1202,6 +1202,34 @@ class RealMpvTests(unittest.TestCase):
             widget.shutdown()
             self.wait(lambda: widget._shutdown_emitted, 5)
 
+    def test_real_worker_waits_for_parent_frame_lock_then_publishes(self):
+        make_file = tempfile.TemporaryFile
+        handles = []
+        def locked_file():
+            parent = make_file()
+            fcntl.flock(parent.fileno(), fcntl.LOCK_SH)
+            handles.append(parent)
+            return parent
+
+        try:
+            with patch('video.tempfile.TemporaryFile', side_effect=locked_file), \
+                 patch.dict(os.environ, {'ZAPTUX_GL_WORKER': '0'}):
+                self.widget.load_file(self.video)
+                self.wait(lambda: self.widget.pending is not None and self.widget.pending.loaded)
+                player = self.widget.pending
+                assert player is not None
+                end = time.monotonic() + 0.5
+                while time.monotonic() < end:
+                    self.app.processEvents()
+                    time.sleep(.01)
+                self.assertEqual(bytes(player.memory[:FRAME_HEADER]), bytes(FRAME_HEADER))
+                self.assertFalse(self.frames)
+                fcntl.flock(handles[0].fileno(), fcntl.LOCK_UN)
+                self.wait(lambda: bool(self.frames))
+        finally:
+            if handles and not handles[0].closed:
+                fcntl.flock(handles[0].fileno(), fcntl.LOCK_UN)
+
     def test_frame_storage_reservation_precedes_worker_launch(self):
         calls = []
         reserve = os.posix_fallocate

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressDialog,
     QPushButton,
     QSpinBox,
@@ -137,9 +138,14 @@ class Separator:
 
 
 class SetupDialog(QDialog):
-    """Edit a settings dictionary. result_settings() is None unless saved."""
+    """Edit settings; an optional GUI-thread callback supplies recent channel-load events.
 
-    def __init__(self, settings, parent=None, *, current_channel_number=None):
+    Without a callback, the standalone diagnostics log stays empty. The callback
+    returns a snapshot of safe, already-formatted events, not general log records.
+    result_settings() is None unless saved.
+    """
+
+    def __init__(self, settings, parent=None, *, current_channel_number=None, channel_load_log_snapshot=None):
         super().__init__(parent)
         if not isinstance(settings, dict):
             raise TypeError("settings must be a dictionary")
@@ -267,6 +273,7 @@ class SetupDialog(QDialog):
         self.always_on_top = QCheckBox("Always on top")
         self.import_shuffle = QCheckBox("Shuffle newly imported folders and playlists")
         self.playback_diagnostics = QCheckBox("Playback diagnostics")
+
         self.auto_remove_after = QSpinBox()
         self.auto_remove_after.setRange(0, 2147483647)
         auto_remove = settings.get("auto_remove_after", 3)
@@ -284,14 +291,19 @@ class SetupDialog(QDialog):
         self._unknown_render_mode = mode is not None and (not isinstance(mode, str) or mode not in known_modes)
         if mode is None or self._unknown_render_mode:
             self.render_mode.addItem("Legacy (keep previous resolution)", None)
-        for label, value in (("Auto", "auto"), ("Hardware", "hardware"),
+        for label, value in (("Hardware", "hardware"),
                              ("Software", "software"), ("Software (low)", "software_low")):
             self.render_mode.addItem(label, value)
         self.render_mode.setToolTip(
-            "Rendering mode applies on the next video load. Auto may fall back to software; "
-            "Hardware requires native X11 rendering. Legacy keeps the previous resolution and session-cap behavior."
+            "Rendering mode applies on the next video load. Hardware requires native X11 rendering. "
+            "Legacy keeps the previous resolution and session-cap behavior."
         )
-        index = self.render_mode.findData(mode) if not self._unknown_render_mode else 0
+        if mode == "auto":
+            self.render_mode.setToolTip(self.render_mode.toolTip() +
+                                        " Saved Auto mode will change to the selected mode when you save "
+                                        "(Hardware by default); "
+                                        "Hardware does not automatically fall back to software.")
+        index = self.render_mode.findData("hardware" if mode == "auto" else mode) if not self._unknown_render_mode else 0
         self.render_mode.setCurrentIndex(index)
         self._render_mode_changed = False
         self.render_mode.currentIndexChanged.connect(self._mark_render_mode_changed)
@@ -321,6 +333,7 @@ class SetupDialog(QDialog):
         self.import_shuffle.setChecked(settings.get("import_shuffle", True) is True)
         self.playback_diagnostics.setChecked(settings.get("playback_diagnostics", False) is True)
 
+
         self.startup_channel.currentIndexChanged.connect(
             lambda: self.startup_channel_number.setEnabled(self.startup_channel.currentData() == "channel"))
         self.startup_channel_number.setEnabled(self.startup_channel.currentData() == "channel")
@@ -340,13 +353,40 @@ class SetupDialog(QDialog):
             options.addRow(label, row)
         options.addRow("Aspect ratio", self.aspect_ratio)
         options.addRow("Rendering", self.render_mode)
-        options.addRow("", self.playback_diagnostics)
+        if mode == "auto":
+            migration_notice = QLabel("Previously saved Auto rendering will change to the selected mode on save "
+                                      "(Hardware by default). Hardware does not automatically fall back to software.")
+            migration_notice.setWordWrap(True)
+            options.addRow("", migration_notice)
         options.addRow("YouTube preferred quality", self.youtube_max_height)
         options.addRow("Channel banner (Spacebar)", self.banner_mode)
+
+        self.diagnostics_tab = QWidget()
+        self.diagnostics_layout = QVBoxLayout(self.diagnostics_tab)
+        self.diagnostics_layout.addWidget(self.playback_diagnostics)
+
+        info = QLabel("Recent channel loads (this session only). Events update automatically and contain "
+                      "only channel numbers, timings and diagnostic categories.")
+        info.setWordWrap(True)
+        self.diagnostics_layout.addWidget(info)
+        self.channel_load_log_view = QPlainTextEdit()
+        self.channel_load_log_view.setReadOnly(True)
+        self.channel_load_log_view.setPlaceholderText("No channel load events yet.")
+        self.diagnostics_layout.addWidget(self.channel_load_log_view)
+        self._channel_load_log_snapshot = channel_load_log_snapshot
+        self._channel_load_log_last = None
+        self._channel_load_log_timer = QTimer(self)
+        self._channel_load_log_timer.setInterval(250)
+        self._channel_load_log_timer.timeout.connect(self._refresh_channel_load_log)
+        self.finished.connect(self._channel_load_log_timer.stop)
+        if channel_load_log_snapshot is not None:
+            self._refresh_channel_load_log()
+            self._channel_load_log_timer.start()
 
         tabs = QTabWidget()
         tabs.addTab(channel_page, "Channels")
         tabs.addTab(options_page, "Options")
+        tabs.addTab(self.diagnostics_tab, "Diagnostics")
         tabs.addTab(about_page, "About")
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -367,6 +407,14 @@ class SetupDialog(QDialog):
                     if item is not None:
                         self.table.scrollToItem(item)
                     break
+
+    def _refresh_channel_load_log(self):
+        if self._channel_load_log_snapshot is None:
+            return
+        snapshot = tuple(self._channel_load_log_snapshot())
+        if snapshot != self._channel_load_log_last:
+            self._channel_load_log_last = snapshot
+            self.channel_load_log_view.setPlainText('\n'.join(snapshot))
 
     def _replace_channels(self, channels):
         """Place records at their numbers, retaining a legacy zero in a free row."""
@@ -845,6 +893,7 @@ class SetupDialog(QDialog):
             return
         self._cancel_list_load()
         result = deepcopy(self._settings)
+        result.pop("full_reload_channels", None)
         result.update(startup_window=self.startup_window.currentData(),
                       startup_channel=self.startup_channel.currentData(),
                       startup_channel_number=self.startup_channel_number.value(),
@@ -856,6 +905,7 @@ class SetupDialog(QDialog):
                       offline_check_interval_days=self.offline_check_interval_days.value(),
                       aspect_ratio=self.aspect_ratio.currentData(),
                       playback_diagnostics=self.playback_diagnostics.isChecked(),
+
                       youtube_max_height=self.youtube_max_height.currentData(),
                       banner_mode=self.banner_mode.currentData())
         if not self._unknown_render_mode or self._render_mode_changed:

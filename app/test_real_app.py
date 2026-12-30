@@ -55,7 +55,7 @@ class RealHandoffTests(unittest.TestCase):
                            check=True, timeout=20)
             store = ConfigStore(Path(directory) / 'settings.json')
             store.save(Settings(fullscreen=False, borderless_windowed=True, last_channel=1,
-                                channels=(Channel(1, 'Changing', 'file', video),)))
+                                channels=(Channel(1, 'Changing', 'file', video),), render_mode='software'))
             from mpv_handoff.video import VideoWidget
             window = Window(store, lambda parent: VideoWidget(parent, audio='null', frame_size=(160, 90)),
                             cache_path=Path(directory) / 'cache' / 'metadata.json')
@@ -116,7 +116,8 @@ class RealHandoffTests(unittest.TestCase):
             async def discover(source):
                 return tuple(Media(path, path, 20) for path in paths)
             store = ConfigStore(Path(directory) / 'settings.json')
-            store.save(Settings(False, 1, (Channel(1, 'Directory', 'directory', directory),)))
+            store.save(Settings(False, 1, (Channel(1, 'Directory', 'directory', directory),),
+                                render_mode='software'))
             from mpv_handoff.video import VideoWidget
             rng = Mock()
             rng.randrange.return_value = 0
@@ -164,7 +165,8 @@ class RealHandoffTests(unittest.TestCase):
             store = ConfigStore(Path(directory) / 'settings.json')
             store.save(Settings(False, 1, (Channel(1, 'First', 'file', first),
                                             Channel(2, 'Second', 'file', second),
-                                            Channel(3, 'Missing', 'file', str(Path(directory) / 'missing')))))
+                                            Channel(3, 'Missing', 'file', str(Path(directory) / 'missing'))),
+                                render_mode='software'))
             from mpv_handoff.video import VideoWidget
             window = Window(store, lambda parent: VideoWidget(parent, audio='null'))
             window.show()
@@ -211,14 +213,15 @@ class RealHandoffTests(unittest.TestCase):
                 self.assertEqual(window.hud._display, (3, 'Missing', 'offline'))
                 process = current.process
                 previous_widget = window.video
-                window.settings = Settings(False)
+                window.settings = Settings(False, render_mode='software')
                 window.select(None)
                 self.assertTrue(window.video_resetting)
                 self.assertIsNone(previous_widget.current)
                 self.assertTrue(wait_for(lambda: not window.video_resetting))
                 self.assertIsNotNone(process.poll(), 'previous player must be reaped')
                 self.assertIsNot(window.video, previous_widget)
-                window.settings = Settings(False, 1, (Channel(1, 'First', 'file', first),))
+                window.settings = Settings(False, 1, (Channel(1, 'First', 'file', first),),
+                                           render_mode='software')
                 window.select(1)
                 self.assertTrue(wait_for(lambda: window.video.status[0] == 'loaded'))
             finally:

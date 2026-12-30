@@ -39,6 +39,9 @@ class ControlledWorker(QObject):
 class IncrementalAppTests(app_test_support.AppTestCase):
     def setUp(self):
         super().setUp()
+        connectivity_patch = patch('main.start_youtube_connectivity_check')
+        connectivity_patch.start()
+        self.addCleanup(connectivity_patch.stop)
         ControlledWorker.instances = []
         self.youtube = Channel(2, 'YouTube', 'playlist', 'https://youtube.com/playlist?list=PL')
         self.store.save(Settings(False, 1, (Channel(1, 'File', 'file', '/one'), self.youtube)))
@@ -104,6 +107,45 @@ class IncrementalAppTests(app_test_support.AppTestCase):
         assert isinstance(window.timeline, YouTubeSession)
         self.assertIs(window.timeline.cursor, self.cursor)
         self.full_discovery.assert_not_called()
+
+    def test_cached_session_waiting_for_refill_keeps_attempt_until_handoff(self):
+        window, worker = self.begin()
+        self.emit_start(worker)
+        worker.finished.emit()
+        session = window.timeline
+        window.select(1)
+        self.clock.monotonic.return_value = 110
+        with patch.object(session, 'position', return_value=None):
+            window.select(2)
+        self.assertIsNotNone(window.channel_load_attempt)
+        self.assertEqual(window.channel_load_attempt[0], 2)
+        refill = ControlledWorker.instances[-1]
+        self.clock.monotonic.return_value = 112
+        refill.batch.emit(refill.generation, (self.second,), self.next_cursor)
+        window.video.handoff.status = ('loaded', None)
+        self.clock.monotonic.return_value = 115
+        window.tick()
+        self.assertIsNone(window.channel_load_attempt)
+        self.assertTrue(any('channel=2 trigger=selection status=success elapsed_seconds=5.000' in event
+                            for event in window.channel_load_log))
+
+    def test_cached_session_waiting_refill_failure_finishes_attempt(self):
+        window, worker = self.begin()
+        self.emit_start(worker)
+        worker.finished.emit()
+        session = window.timeline
+        window.select(1)
+        self.clock.monotonic.return_value = 110
+        with patch.object(session, 'position', return_value=None):
+            window.select(2)
+            refill = ControlledWorker.instances[-1]
+            refill.failed.emit(refill.generation, 'private failure')
+            self.clock.monotonic.return_value = 114
+            window.tick()
+        self.assertIsNone(window.channel_load_attempt)
+        self.assertTrue(any('channel=2 trigger=selection status=failed elapsed_seconds=4.000' in event
+                            for event in window.channel_load_log))
+        self.assertNotIn('private failure', '\n'.join(window.channel_load_log))
 
     def test_return_after_prepared_buffer_ends_replays_tail_and_refills(self):
         window, worker = self.begin()
@@ -199,7 +241,8 @@ class IncrementalAppTests(app_test_support.AppTestCase):
         self.assertEqual(window.video.loads[-1], self.second.source)
         self.assertTrue(window.hud.isHidden())
 
-    def test_failed_youtube_items_skip_and_stop_after_three_attempts(self):
+    @patch('main.start_youtube_connectivity_check')
+    def test_failed_youtube_items_skip_and_stop_after_three_attempts(self, check):
         window, worker = self.begin()
         self.emit_start(worker)
         worker.batch.emit(worker.generation, (self.second, self.first), self.next_cursor)
@@ -210,8 +253,10 @@ class IncrementalAppTests(app_test_support.AppTestCase):
             assert window.hud._display is not None
             if attempt < 3:
                 self.assertEqual(window.hud._display[2], 'loading')
+                check.assert_not_called()
             else:
                 self.assertEqual(window.hud._display[2], 'offline')
+                check.assert_called_once()
 
     def test_auth_hint_on_virtual_item_uses_virtual_failure_recovery(self):
         window, worker = self.begin()

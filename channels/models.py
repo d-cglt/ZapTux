@@ -81,7 +81,8 @@ class Settings:
     volume: int = 100
     render_resolution: str = "auto"
     playback_diagnostics: bool = False
-    render_mode: str | None = "auto"
+    render_mode: str | None = "hardware"
+
 
     def __post_init__(self):
         if type(self.fullscreen) is not bool:
@@ -139,7 +140,7 @@ class Settings:
         optional = {"separators", "startup_window", "startup_channel", "startup_channel_number",
                     "always_on_top", "import_shuffle", "aspect_ratio", "borderless_windowed", "borderless_geometry",
                     "auto_remove_after", "offline_check_interval_days", "banner_mode", "youtube_max_height", "auto_renumber", "volume", "render_resolution", "playback_diagnostics", "render_mode"}
-        if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional:
+        if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional - {"full_reload_channels"}:
             raise ValidationError("settings must contain fullscreen, last_channel and channels, with only known optional fields")
         if not isinstance(data["channels"], list):
             raise ValidationError("channels must be a list")

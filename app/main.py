@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import random
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import date
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 playback_log = logging.getLogger('zaptux.audio')
 DIRECT_AUTH_RETRY_DELAY = 3.0
 DIRECT_AUTH_MAX_RETRIES = 5
+CHANNEL_LOAD_LOG_LIMIT = 200
 
 
 def _lavfi_escape(text, special):
@@ -73,7 +76,7 @@ from app.video_area import VideoArea
 from app.window_shape import RoundedWindowEffect, native_video_region
 from app.youtube_session_worker import YouTubeSessionCursor, YouTubeSessionWorker
 from channels import ConfigError, ConfigStore, Settings
-from mpv_handoff.network_diagnostics import diagnose as diagnose_network
+from mpv_handoff.network_diagnostics import diagnose as diagnose_network, diagnose_connectivity, Status
 from mpv_handoff.video import VideoWidget
 from setup_ui import SetupDialog
 from virtual_tv.discovery import youtube_channel_url
@@ -107,6 +110,31 @@ def start_network_diagnostics(channel_number, source):
     except RuntimeError:
         _network_diagnostics_slots.release()
         playback_log.warning('network diagnostic channel=%s result=unavailable', channel_number)
+
+
+def start_youtube_connectivity_check(results):
+    def deliver(status):
+        results.put_nowait(status)
+
+    if not _network_diagnostics_slots.acquire(blocking=False):
+        deliver(Status.UNKNOWN)
+        return
+
+    def run():
+        try:
+            try:
+                status = diagnose_connectivity()
+            except Exception:  # noqa: BLE001 - diagnostics must not interrupt playback
+                status = Status.UNKNOWN
+            deliver(status)
+        finally:
+            _network_diagnostics_slots.release()
+
+    try:
+        threading.Thread(target=run, daemon=True, name='youtube-connectivity').start()
+    except RuntimeError:
+        _network_diagnostics_slots.release()
+        deliver(Status.UNKNOWN)
 
 
 class AppVideoWidget(VideoWidget):
@@ -191,6 +219,12 @@ class Window(QMainWindow):
         self.selected = None
         self.pending = None
         self.loading_channel = None
+        self.channel_load_attempt = None
+        self.channel_handoff_started = None
+        self.channel_load_log = deque(maxlen=CHANNEL_LOAD_LOG_LIMIT)
+        self.youtube_connectivity_result = None
+        self.channel_load_armed = False
+        self.channel_load_trigger = 'startup'
         self.loading_live_race = False
         self.direct_auth_channel = None
         self.direct_auth_retries = 0
@@ -312,6 +346,9 @@ class Window(QMainWindow):
         self.mode_action = self.menu.addAction('', self.toggle_fullscreen)
         self.menu.addAction('Exit\tEsc', self.close)
         self.menu.aboutToHide.connect(lambda: self.hud.set_menu_open(False))
+        self.refresh_key_widgets = (self.menu, volume_row, self.volume_slider)
+        for widget in self.refresh_key_widgets:
+            widget.installEventFilter(self)
         for surface in (self, self.video_area, self.video_area.surface, self.status, self.video):
             self.track_mouse(surface)
         self.timer = QTimer(self)
@@ -349,6 +386,10 @@ class Window(QMainWindow):
         return horizontal | vertical if horizontal and vertical else Qt.Edge(0)
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress and watched in getattr(self, 'refresh_key_widgets', ())
+                and event.key() == Qt.Key.Key_F5):
+            self.handle_refresh_key(event)
+            return True
         if (watched in (self, self.video_area, self.video_area.surface, self.video) and
                 event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.WindowStateChange,
                                  QEvent.Type.ScreenChangeInternal,
@@ -540,6 +581,16 @@ class Window(QMainWindow):
             self.observe_channel(channel, True)
 
     def show_offline(self, channel, *, reason='unspecified', observe=True):
+        if (not self.closing and self.offline_static is None and channel is not None
+                and channel.number == self.selected and self.discovery_kind(channel) == 'youtube'
+                and (reason in ('youtube_discovery_failed', 'youtube_refill_failed')
+                     or (reason in ('player_error', 'player_timeout', 'player_idle')
+                         and isinstance(self.timeline, YouTubeSession)))):
+            results = queue.Queue(maxsize=1)
+            self.youtube_connectivity_result = (self.discovery_generation, channel.number, results)
+            start_youtube_connectivity_check(results)
+        if channel is not None and channel.number == self.selected:
+            self.finish_channel_load('failed', channel.number)
         retrying = self.offline_retrying
         if self.offline_static is None:
             playback_log.warning('channel offline channel=%s reason=%s player_state=%s pending=%s discovering=%s',
@@ -709,13 +760,87 @@ class Window(QMainWindow):
         self.direct_auth_retries = 0
         self.direct_auth_retry_at = None
 
-    def select(self, number, *, fresh=False):
+    def begin_channel_load(self, channel):
+        if self.channel_load_armed and self.channel_load_attempt is None:
+            self.channel_load_armed = False
+            trigger = self.channel_load_trigger
+            trigger = trigger if trigger in ('startup', 'selection', 'reload', 'retry', 'setup') else 'other'
+            self.channel_load_attempt = (channel.number, trigger, time.monotonic(), self.video.current)
+            self.channel_load_log.append(f'channel load start channel={channel.number:d} trigger={trigger}')
+
+    def channel_load_stage(self, stage, outcome, elapsed):
+        if self.channel_load_attempt is None:
+            return
+        if stage not in ('channel_resolution', 'playlist_resolution', 'first_page', 'video_metadata',
+                         'startup', 'playback_handoff'):
+            return
+        if outcome not in ('success', 'unavailable', 'timeout', 'extractor_failure', 'invalid_metadata',
+                           'cancelled', 'other'):
+            outcome = 'other'
+        self.channel_load_log.append(f'channel load stage channel={self.channel_load_attempt[0]:d} '
+                                     f'stage={stage} outcome={outcome} elapsed_seconds={max(0.0, elapsed):.3f}')
+
+    def drain_youtube_diagnostics(self, worker):
+        take = cast(Callable[[], tuple[tuple[str, str, float], ...]] | None,
+                    getattr(worker, 'take_diagnostics', None))
+        if not callable(take):
+            return
+        events = take()
+        if worker.generation == self.discovery_generation and self.channel_load_attempt is not None:
+            for stage, outcome, elapsed in events:
+                self.channel_load_stage(stage, outcome, elapsed)
+
+    def finish_channel_load(self, status, number=None):
+        attempt = self.channel_load_attempt
+        if attempt is None or (number is not None and number != attempt[0]):
+            return
+        self.channel_load_attempt = None
+        self.channel_handoff_started = None
+        channel_number, trigger, started, _old_player = attempt
+        elapsed = max(0.0, time.monotonic() - started)
+        safe_status = status if status in ('success', 'failed', 'cancelled') else 'other'
+        self.channel_load_log.append(f'channel load result channel={channel_number:d} trigger={trigger} '
+                                     f'status={safe_status} elapsed_seconds={elapsed:.3f}')
+        playback_log.info('channel load result channel=%d trigger=%s status=%s elapsed_seconds=%.3f',
+                          channel_number, trigger, status, elapsed)
+
+    def finish_channel_load_handoff(self, channel):
+        attempt = self.channel_load_attempt
+        if (attempt is not None and channel is not None and channel.number == attempt[0]
+                and channel == self.loading_channel and self.video.current is not None
+                and self.video.current is not attempt[3] and self.video.status[0] == 'loaded'):
+            if self.channel_handoff_started is not None:
+                self.channel_load_stage('playback_handoff', 'success', time.monotonic() - self.channel_handoff_started)
+            self.finish_channel_load('success', channel.number)
+
+    def full_reload_current_channel(self):
+        channel = next((c for c in self.settings.channels
+                        if c.number == self.selected and c.active and c.source.strip()), None)
+        if self.closing or channel is None:
+            return
+        self.select(channel.number, full_reload=True)
+
+    def select(self, number, *, fresh=False, full_reload=False, _trigger=None):
+        channels = tuple(c for c in self.settings.channels if c.active and c.source.strip())
+        channel = next((c for c in channels if c.number == number), channels[0] if channels else None)
+
+        if full_reload and channel is not None:
+            self.sessions.pop(channel, None)
+            self.live_virtual = None
+            self.pending = None
+            self.video.stop()
+            self.live_player = self.live_channel = self.loading_channel = None
+            self.cancel_discovery()
+        self.finish_channel_load('cancelled')
+        self.channel_load_armed = True
+        self.channel_load_trigger = (_trigger or ('reload' if full_reload else 'retry' if fresh
+                                                 else 'startup' if self.selected is None else 'selection'))
         # A retiring native widget cannot accept loads; retain only the latest selection.
         if self.video_resetting and self.style_reset_selection is not None:
             channels = tuple(c for c in self.settings.channels if c.active and c.source.strip())
             channel = next((c for c in channels if c.number == number), channels[0] if channels else None)
             self.selected = channel.number if channel is not None else None
-            self.style_reset_selection = (self.selected, fresh)
+            self.style_reset_selection = (self.selected, fresh or full_reload)
             self.navigation_target = self.navigation_deadline = None
             self.clear_numeric_input()
             if channel is not None:
@@ -727,7 +852,7 @@ class Window(QMainWindow):
         self.offline_retrying = fresh
         self.offline_retry_player = self.video.current if fresh and self.offline_static == 'active' else None
         self.offline_retry_at = None
-        self.force_next_discovery = fresh
+        self.force_next_discovery = fresh or full_reload
         self.directory_recovery = None
         self.virtual_failures = 0
         self.virtual_waiting = False
@@ -782,12 +907,16 @@ class Window(QMainWindow):
             self.video.cancel_pending()
             self.loading_channel = None
             self.advance_timeline()
+            if self.timeline_position is None:
+                self.begin_channel_load(channel)
+            else:
+                self.channel_load_armed = False
             if isinstance(session, YouTubeSession):
                 session.refill_failed = False
                 self.refill_youtube()
             return
 
-        if (self.video.current is not None and channel == self.live_channel
+        if (not full_reload and self.video.current is not None and channel == self.live_channel
                 and self.video.status[0] not in ('error', 'timeout')
                 and self.discovery_kind(channel) is None):
             self.pending = None
@@ -797,6 +926,7 @@ class Window(QMainWindow):
             self.stack.setCurrentWidget(self.video)
             self.hud.raise_()
             self.update_hud(channel, 'live')
+            self.channel_load_armed = False
             return
         self.pending = channel
         if not self.offline_retrying:
@@ -809,6 +939,7 @@ class Window(QMainWindow):
         if self.pending is None or self.closing or self.video_resetting:
             return
         channel = self.pending
+        self.begin_channel_load(channel)
         self.loading_live_race = False
         kind = self.discovery_kind(channel)
         playback_log.info('channel load channel=%d path=%s', channel.number,
@@ -841,6 +972,8 @@ class Window(QMainWindow):
         else:
             self.pending = None
             self.loading_channel = channel
+            if self.channel_load_attempt is not None:
+                self.channel_handoff_started = time.monotonic()
             if self.video.current is None:
                 self.show_status('')
             load_live_race = getattr(self.video, 'load_live_race', None)
@@ -865,6 +998,9 @@ class Window(QMainWindow):
         worker.start()
 
     def on_youtube_started(self, generation, start, anchor_time, cursor):
+        worker = self.sender()
+        if isinstance(worker, YouTubeSessionWorker):
+            self.drain_youtube_diagnostics(worker)
         if self.closing or generation != self.discovery_generation or not self.discovering:
             return
         channel = next((c for c in self.settings.channels if c.number == self.selected and c.active), None)
@@ -885,6 +1021,9 @@ class Window(QMainWindow):
         self.advance_timeline()
 
     def on_youtube_failed(self, generation, message):
+        worker = self.sender()
+        if isinstance(worker, YouTubeSessionWorker):
+            self.drain_youtube_diagnostics(worker)
         if self.closing or generation != self.discovery_generation:
             return
         if isinstance(self.timeline, YouTubeSession):
@@ -1011,6 +1150,8 @@ class Window(QMainWindow):
 
     def on_discovery_finished(self):
         worker = self.sender()
+        if isinstance(worker, YouTubeSessionWorker):
+            self.drain_youtube_diagnostics(worker)
         self.discovery_workers.discard(worker)
         worker.deleteLater()
         self.finish_close_if_ready()
@@ -1031,6 +1172,9 @@ class Window(QMainWindow):
         self.timeline_position = key
         self.virtual_waiting = False
         self.loading_channel = self.virtual_channel
+        self.begin_channel_load(self.virtual_channel)
+        if self.channel_load_attempt is not None:
+            self.channel_handoff_started = time.monotonic()
         self.video.load_file(position.media.source,
                              timeout=60 if self.discovery_kind(self.virtual_channel) == 'youtube' else 10,
                              start_offset=float(position.offset), preserve_current_on_failure=True,
@@ -1040,6 +1184,23 @@ class Window(QMainWindow):
             self.hud.update_hud(self.virtual_channel, 'loading', reveal=not same_channel)
 
     def tick(self):
+        pending_check = self.youtube_connectivity_result
+        if pending_check is not None:
+            generation, number, results = pending_check
+            if self.closing or generation != self.discovery_generation or number != self.selected or self.navigation_target is not None:
+                self.youtube_connectivity_result = None
+            else:
+                try:
+                    result = results.get_nowait()
+                except queue.Empty:
+                    pass
+                else:
+                    self.youtube_connectivity_result = None
+                    outcome = 'confirmed' if result == Status.CONFIRMED else 'inconclusive'
+                    self.channel_load_log.append(f'network diagnostic channel={number:d} internet={outcome}')
+        for worker in tuple(self.discovery_workers):
+            if isinstance(worker, YouTubeSessionWorker):
+                self.drain_youtube_diagnostics(worker)
         if self.closing or self.video_resetting:
             return
         if self.numeric_deadline is not None and time.monotonic() >= self.numeric_deadline:
@@ -1090,6 +1251,7 @@ class Window(QMainWindow):
             if self.discovery_preview:
                 self.sync_live_channel()
                 if self.video.status[0] == 'loaded':
+                    self.finish_channel_load_handoff(self.loading_channel)
                     self.observe_live_player(self.loading_channel)
                     self.status.hide()
                     self.stack.setCurrentWidget(self.video)
@@ -1116,6 +1278,7 @@ class Window(QMainWindow):
         if self.virtual_waiting:
             return
         if state == 'loaded' or (state == 'idle' and self.video.current is not None and channel == self.live_channel):
+            self.finish_channel_load_handoff(channel)
             if channel == self.loading_channel and channel == self.live_channel:
                 self.loading_live_race = False
             if self.direct_auth_channel is not None:
@@ -1136,6 +1299,10 @@ class Window(QMainWindow):
             self.stack.setCurrentWidget(self.video)
             self.hud.raise_()
         elif state in ('error', 'timeout'):
+            if self.channel_handoff_started is not None:
+                self.channel_load_stage('playback_handoff', 'timeout' if state == 'timeout' else 'other',
+                                        time.monotonic() - self.channel_handoff_started)
+                self.channel_handoff_started = None
             playback_log.warning('channel playback failure channel=%s state=%s virtual=%s',
                                  channel.number if channel else 'none', state, self.timeline is not None)
             if (state == 'error' and self.timeline is None and channel is not None
@@ -1588,7 +1755,9 @@ class Window(QMainWindow):
         data = asdict(self.settings)
         data['channels'] = list(data['channels'])
         data['separators'] = list(data['separators'])
-        dialog = SetupDialog(data, self, current_channel_number=self.selected)
+        dialog = SetupDialog(data, self, current_channel_number=self.selected,
+                             channel_load_log_snapshot=lambda: tuple(self.channel_load_log))
+
         dialog.setCursor(Qt.CursorShape.ArrowCursor)
         result = dialog.exec()
         if self.closing:
@@ -1639,13 +1808,15 @@ class Window(QMainWindow):
                 updated = replace(updated, last_channel=choice if choice in playable else playable[0])
         mode_only = (updated.render_mode != self.settings.render_mode and
                      replace(updated, render_mode=self.settings.render_mode) == self.settings)
+
         if self.persist(updated):
             if restart:
                 self.restart_requested = True
                 return
             self.apply_live_options()
             if not self.closing and not mode_only:
-                self.select(selected if self.selected is not None else updated.last_channel)
+                choice = selected if self.selected is not None else updated.last_channel
+                self.select(choice, _trigger='setup' if choice == self.selected else None)
 
     def clear_numeric_input(self):
         self.numeric_digits = ''
@@ -1663,6 +1834,7 @@ class Window(QMainWindow):
         index = numbers.index(current) if current in numbers else 0
         target = numbers[(index + direction) % len(numbers)]
         if target != current:
+            self.finish_channel_load('cancelled')
             self.clear_direct_auth_retry(cancelled=True)
             self.cancel_discovery()
             self.pending = None
@@ -1672,6 +1844,13 @@ class Window(QMainWindow):
         self.navigation_deadline = time.monotonic() + 1.0
         channel = next(c for c in self.settings.channels if c.number == target)
         self.update_hud(channel, 'loading')
+
+    def handle_refresh_key(self, event):
+        if (not self.closing and not self.setup_open and QApplication.activeModalWidget() is None
+                and not event.isAutoRepeat() and self.navigation_target is None
+                and self.numeric_deadline is None):
+            self.full_reload_current_channel()
+        event.accept()
 
     def keyPressEvent(self, event):
         if self.closing:
@@ -1693,6 +1872,8 @@ class Window(QMainWindow):
                 alternatives = [number for number in channels if number != self.selected]
                 if alternatives or channels:
                     self.select(random.choice(alternatives or channels))
+        elif key == Qt.Key.Key_F5:
+            self.handle_refresh_key(event)
         elif key == Qt.Key.Key_Escape:
             self.close()
         elif key == Qt.Key.Key_F12:
@@ -1749,7 +1930,7 @@ class Window(QMainWindow):
                 self.live_virtual = None
                 self.offline_static = None
                 navigation = self.navigation_target, self.navigation_deadline
-                self.select(selection, fresh=fresh)
+                self.select(selection, fresh=fresh, _trigger=self.channel_load_trigger)
                 self.navigation_target, self.navigation_deadline = navigation
             else:
                 self.start_pending()
@@ -1787,6 +1968,7 @@ class Window(QMainWindow):
             self.borderless_custom_move = None
             self.borderless_resize_edges = Qt.Edge(0)
             self.closing = True
+            self.finish_channel_load('cancelled')
             if self.native_overlay is not None:
                 self.native_overlay.shutdown()
             self.clear_direct_auth_retry(cancelled=True)

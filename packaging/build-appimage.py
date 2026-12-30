@@ -17,7 +17,7 @@ FFMPEG_LIBRARIES = ('libavcodec.so.63', 'libavdevice.so.63', 'libavfilter.so.12'
                     'libavformat.so.63', 'libavutil.so.61', 'libswresample.so.7',
                     'libswscale.so.10')
 FFMPEG_PREFIXES = tuple(name.rsplit('.', 1)[0] + '.' for name in FFMPEG_LIBRARIES)
-DEFAULT_OUTPUT = ROOT / 'build' / 'zaptux-0.0.3-linux-x86_64.appimage'
+DEFAULT_OUTPUT = ROOT / 'build' / 'zaptux-0.0.4-linux-x86_64.appimage'
 STREAMLINK_VERSION = '8.6.3'
 EJS_VERSION = '0.8.0'
 

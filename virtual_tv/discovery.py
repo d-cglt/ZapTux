@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import json
+import logging
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ParamSpec, TypeVar
@@ -19,6 +21,28 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 class DiscoveryError(Exception):
     """Discovery could not produce a trustworthy complete result."""
+
+
+class ExtractorFailure(DiscoveryError):
+    """The metadata tool could not start or returned a failure."""
+
+
+class InvalidMetadata(DiscoveryError):
+    """The metadata tool returned malformed metadata."""
+
+
+def diagnostic_category(exc):
+    """Classify only known exception types, never exception text."""
+    if isinstance(exc, asyncio.CancelledError):
+        return 'cancelled'
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or isinstance(
+            exc.__cause__, (TimeoutError, asyncio.TimeoutError)):
+        return 'timeout'
+    if isinstance(exc, ExtractorFailure):
+        return 'extractor_failure'
+    if isinstance(exc, (InvalidMetadata, TypeError, ValueError, KeyError)):
+        return 'invalid_metadata'
+    return 'other'
 
 
 class PlaylistChanged(DiscoveryError):
@@ -54,6 +78,8 @@ _AVAILABLE_STATUSES = ('public', 'unlisted')
 _YOUTUBE_START_BATCH_SIZE = 16
 _YOUTUBE_BATCH_SIZE = 64
 _YOUTUBE_PROGRESS_UPDATES = 100
+
+log = logging.getLogger('zaptux.audio')
 
 
 def _confirmed_or_missing(metadata, key, values):
@@ -173,6 +199,7 @@ class Discovery:
         self.ttl, self.cache_size, self.timeout = ttl, cache_size, timeout
         self.youtube_concurrency = youtube_concurrency
         self.yt_dlp, self.ffprobe = yt_dlp, ffprobe
+        self.diagnostic_callback: Callable[[str, str, float], None] | None = None
         self._cache = OrderedDict()
 
     def clear(self):
@@ -223,6 +250,24 @@ class Discovery:
         url = _playlist_url(source)
         return await self._cached(('youtube', url), lambda: self._youtube(url, progress), refresh, progress)
 
+    @contextmanager
+    def diagnostic_stage(self, stage, *, deferred_cancellation=None):
+        started = time.monotonic()
+        result = ['success']
+        try:
+            yield result
+        except BaseException as exc:
+            result[0] = diagnostic_category(exc)
+            raise
+        finally:
+            event = (stage, result[0], max(0.0, time.monotonic() - started))
+            if result[0] == 'cancelled' and deferred_cancellation is not None:
+                deferred_cancellation.append(event)
+            else:
+                callback = getattr(self, 'diagnostic_callback', None)
+                if callback is not None:
+                    callback(*event)
+
     async def youtube_channel_playlist(self, source):
         """Resolve a channel URL to its canonical uploads playlist URL.
 
@@ -236,34 +281,35 @@ class Discovery:
             data = await self._run(self.yt_dlp, '--ignore-config', '--no-warnings',
                                    '--no-ignore-errors', '--flat-playlist', '--dump-single-json',
                                    '--playlist-items', '1', '--', url)
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             raise DiscoveryError('YouTube channel metadata request timed out') from exc
         channel_id = data.get('channel_id') if isinstance(data, dict) else None
         if not isinstance(channel_id, str) or re.fullmatch(r'UC[A-Za-z0-9_-]{22}', channel_id) is None:
-            raise DiscoveryError('Invalid YouTube channel metadata')
+            raise InvalidMetadata('Invalid YouTube channel metadata')
         return 'https://www.youtube.com/playlist?list=UU' + channel_id[2:]
 
-    async def _youtube_start_items(self, url, first, last, expected_count=None):
+    async def _youtube_start_items(self, url, first, last, expected_count=None, *, allow_short=False):
         selection = str(first) if first == last else f'{first}:{last}'
         data = await self._run(self.yt_dlp, '--ignore-config', '--no-warnings',
                                '--no-ignore-errors', '--flat-playlist', '--dump-single-json',
                                '--playlist-items', selection, '--', url)
         if not isinstance(data, dict):
-            raise DiscoveryError('Invalid YouTube playlist metadata')
+            raise InvalidMetadata('Invalid YouTube playlist metadata')
         count = data.get('playlist_count')
         entries = data.get('entries')
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise DiscoveryError('Invalid or inconsistent YouTube playlist metadata')
+            raise InvalidMetadata('Invalid or inconsistent YouTube playlist metadata')
         if expected_count is not None and count != expected_count:
             raise PlaylistChanged('YouTube playlist count changed')
-        if count < 1 or not isinstance(entries, list) or len(entries) != last - first + 1:
-            raise DiscoveryError('Invalid or inconsistent YouTube playlist metadata')
+        expected_length = max(0, min(last, count) - first + 1) if allow_short else last - first + 1
+        if count < 1 or not isinstance(entries, list) or len(entries) != expected_length:
+            raise InvalidMetadata('Invalid or inconsistent YouTube playlist metadata')
         for index, entry in enumerate(entries, first):
             if not isinstance(entry, dict):
-                raise DiscoveryError('Invalid YouTube playlist metadata')
+                raise InvalidMetadata('Invalid YouTube playlist metadata')
             if 'playlist_index' in entry and (isinstance(entry['playlist_index'], bool) or
                     not isinstance(entry['playlist_index'], int) or entry['playlist_index'] != index):
-                raise DiscoveryError('Inconsistent YouTube playlist index')
+                raise InvalidMetadata('Inconsistent YouTube playlist index')
         return count, entries
 
     async def youtube_items(self, source, indices, expected_count):
@@ -302,7 +348,7 @@ class Discovery:
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             raise DiscoveryError('YouTube items request timed out') from exc
 
     async def youtube_snapshot(self, source, max_items=10000):
@@ -349,41 +395,78 @@ class Discovery:
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             raise DiscoveryError('YouTube snapshot request timed out') from exc
 
     async def youtube_random_start(self, source, rng):
-        """Choose a random playlist index and offset in the first playable video.
+        """Choose a playable video from the first 16 positions and a random offset.
 
-        ``rng`` supplies ``randrange(start, stop)`` and ``random()`` as in
-        ``random.Random``. Unavailable entries are skipped forward with wraparound,
-        for at most one traversal. Results are not cached.
+        Candidates are tried in random order without replacement. If none are
+        available, fail rather than scan the rest of the playlist. A reliable
+        total count and a complete first page are required. Results are not cached.
+        ``rng`` supplies ``randrange(start, stop)`` and ``random()``.
         """
-        url = _playlist_url(source)
+        with self.diagnostic_stage('playlist_resolution'):
+            url = _playlist_url(source)
+
+        deferred_cancellation = []
+
+        async def request(stage, first, last):
+            started = time.monotonic()
+            log.info('youtube random-start playlist %s started', stage)
+            outcome = 'success'
+            try:
+                with self.diagnostic_stage('first_page', deferred_cancellation=deferred_cancellation):
+                    return await self._youtube_start_items(url, first, last, allow_short=True)
+            except asyncio.CancelledError:
+                outcome = 'cancelled'
+                raise
+            except (TimeoutError, asyncio.TimeoutError):
+                outcome = 'timeout'
+                raise
+            except Exception:
+                outcome = 'failure'
+                raise
+            finally:
+                if outcome != 'cancelled':
+                    log.info('youtube random-start playlist %s outcome=%s elapsed=%.3fs',
+                             stage, outcome, time.monotonic() - started)
 
         async def lookup():
-            count, _ = await self._youtube_start_items(url, 1, 1)
-            index = rng.randrange(1, count + 1)
-            remaining = count
-            while remaining:
-                last = min(index + _YOUTUBE_START_BATCH_SIZE - 1, count, index + remaining - 1)
-                _, entries = await self._youtube_start_items(url, index, last, count)
-                for entry in entries:
-                    try:
+            count, entries = await request('batch', 1, _YOUTUBE_START_BATCH_SIZE)
+            candidates = list(enumerate(entries, 1))
+            while candidates:
+                index, entry = candidates.pop(rng.randrange(0, len(candidates)))
+                try:
+                    with self.diagnostic_stage('video_metadata',
+                                               deferred_cancellation=deferred_cancellation) as result:
                         media = await self._youtube_entry(entry)
-                    except (TypeError, ValueError, KeyError) as exc:
-                        raise DiscoveryError('Invalid YouTube playlist metadata') from exc
-                    if media is not None:
-                        media = replace(media, playlist_index=index)
-                        return YouTubeStart(count, index, media, rng.random() * media.duration)
-                    index = index % count + 1
-                    remaining -= 1
-            raise DiscoveryError('YouTube playlist has no available videos')
+                        if media is None:
+                            result[0] = 'unavailable'
+                except (TypeError, ValueError, KeyError) as exc:
+                    raise DiscoveryError('Invalid YouTube playlist metadata') from exc
+                if media is not None:
+                    media = replace(media, playlist_index=index)
+                    return YouTubeStart(count, index, media, rng.random() * media.duration)
+            raise DiscoveryError('YouTube playlist has no available videos in the first 16 entries')
+
+        def report_deferred(outcome):
+            callback = getattr(self, 'diagnostic_callback', None)
+            for stage, _cancelled, elapsed in deferred_cancellation:
+                if stage == 'first_page':
+                    log.info('youtube random-start playlist batch outcome=%s elapsed=%.3fs', outcome, elapsed)
+                if callback is not None:
+                    callback(stage, outcome, elapsed)
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            report_deferred('timeout')
+            log.info('youtube random-start outcome=timeout')
             raise DiscoveryError('YouTube start request timed out') from exc
+        except asyncio.CancelledError:
+            report_deferred('cancelled')
+            raise
 
     async def directory(self, source, *, refresh=False):
         """Discover non-recursive local video files in case-insensitive name order."""
@@ -400,7 +483,7 @@ class Discovery:
                 *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True)
         except OSError as exc:
-            raise DiscoveryError(f'Cannot start metadata tool: {args[0]}') from exc
+            raise ExtractorFailure(f'Cannot start metadata tool: {args[0]}') from exc
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), self.timeout)
         except BaseException:
@@ -419,11 +502,11 @@ class Discovery:
                 if len(lines) == 1 and lines[0].startswith(prefix) and lines[0][len(prefix):] in _UNAVAILABLE_ERRORS:
                     raise _UnavailableVideo('Video is deleted or private')
             # Tool output may contain private URLs or paths; do not expose it.
-            raise DiscoveryError(f'Metadata tool failed: {args[0]} (exit {process.returncode})')
+            raise ExtractorFailure(f'Metadata tool failed: {args[0]} (exit {process.returncode})')
         try:
             return json.loads(stdout)
         except (ValueError, UnicodeDecodeError) as exc:
-            raise DiscoveryError(f'Invalid metadata from {args[0]}') from exc
+            raise InvalidMetadata(f'Invalid metadata from {args[0]}') from exc
 
     async def _youtube_entry(self, entry):
         if not isinstance(entry, dict):
@@ -525,7 +608,7 @@ class Discovery:
             return tuple(item for item in result if item is not None)
         except (KeyError, TypeError, ValueError) as exc:
             raise DiscoveryError('Invalid YouTube playlist metadata') from exc
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             raise DiscoveryError('YouTube metadata request timed out') from exc
 
     async def _directory(self, source):
@@ -544,7 +627,7 @@ class Discovery:
                     raise DiscoveryError('Invalid local media metadata')
                 result.append(Media(str(path), path.name, _duration(metadata.get('duration'))))
             return tuple(result)
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             raise DiscoveryError('Local metadata request timed out') from exc
         except (OSError, RuntimeError) as exc:
             raise DiscoveryError('Cannot scan directory') from exc

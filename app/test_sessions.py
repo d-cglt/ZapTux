@@ -10,6 +10,151 @@ from virtual_tv.session import INACTIVITY_SECONDS, Session
 
 
 class AppSessionTests(app_test_support.AppTestCase):
+    def test_normal_selection_reuses_restored_and_in_memory_sessions(self):
+        channel = Channel(1, 'Folder', 'directory', self.temp.name)
+        other = Channel(2, 'Other', 'directory', '/other')
+        self.store.save(Settings(False, 1, (channel, other)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation,
+                                       (Media(self.temp.name + '/a', 'a', 100),), None)
+            window.close()
+            self.wait_for(lambda: window.session_save_worker is None)
+            restarted = self.window()
+            self.assertIn(channel, restarted.sessions)
+            cached = Session((Media('/b', 'b', 100),))
+            restarted.sessions[channel] = cached
+            restarted.select(2)
+            restarted.select(1)
+            self.assertIs(restarted.sessions[channel], cached)
+            self.assertIs(restarted.timeline, cached)
+
+    def test_full_reload_selection_cancels_stale_discovery_and_handoff(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        other = Channel(2, 'File', 'file', '/file')
+        self.store.save(Settings(False, 2, (channel, other)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            window.video.load_file('/old')
+            handoff_generation = window.video.handoff.generation
+            generation = window.discovery_generation
+            window.select(1, full_reload=True)
+            window.video.handoff.finish(handoff_generation)
+            self.assertNotEqual(window.video.status[0], 'loaded')
+            window.discovering = True
+            window.on_discovery_result(generation, (Media('/stale', 'stale', 100),), None)
+            self.assertIsNone(window.timeline)
+            self.assertEqual(window.pending, channel)
+
+    def test_select_same_channel_reuses_current_player(self):
+        channel = Channel(1, 'File', 'file', '/file')
+        self.store.save(Settings(False, 1, (channel,)))
+        window = self.window()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        window.select(1)
+        self.assertEqual(len(window.video.loads), 1)
+
+    def test_explicit_youtube_reload_and_deferred_reset_discard_session(self):
+        channel = Channel(1, 'YouTube', 'playlist', 'https://youtube.com/playlist?list=PL')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_youtube_worker') as start:
+            window = self.window()
+            start.reset_mock()
+            window.full_reload_current_channel()
+            start.assert_called_once_with(channel)
+            window.sessions[channel] = Session((Media('/a', 'a', 100),))
+            window.video_resetting = True
+            window.style_reset_selection = (1, False)
+            window.full_reload_current_channel()
+            self.assertNotIn(channel, window.sessions)
+            self.assertEqual(window.style_reset_selection, (1, True))
+
+    def test_full_reload_retry_keeps_retry_semantics(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            session = Session((Media('/a', 'a', 100),))
+            window.sessions[channel] = session
+            window.select(1, fresh=True)
+            self.assertIs(window.timeline, session)
+            self.assertTrue(window.offline_retrying)
+
+    def test_full_reload_discards_only_current_session_and_forces_folder_discovery(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        other = Channel(2, 'Other', 'directory', '/other')
+        self.store.save(Settings(False, 1, (channel, other)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation, (Media('/a', 'a', 100),), None)
+            old_session = window.timeline
+            other_session = Session((Media('/b', 'b', 100),))
+            window.sessions[other] = other_session
+            generation = window.discovery_generation
+            with patch.object(window.video, 'stop', wraps=window.video.stop) as stop:
+                window.full_reload_current_channel()
+                stop.assert_called_once_with()
+            self.assertNotIn(channel, window.sessions)
+            self.assertIs(window.sessions[other], other_session)
+            self.assertIsNone(window.timeline)
+            self.assertTrue(window.force_next_discovery)
+            self.assertEqual(window.pending, channel)
+            window.discovering = True
+            window.on_discovery_result(generation, (Media('/stale', 'stale', 100),), None)
+            self.assertIsNone(window.timeline)
+            self.assertIsNot(old_session, window.timeline)
+
+    def test_full_reload_forces_folder_worker_and_cancels_old_discovery(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+        with patch('main.DiscoveryWorker') as worker_class:
+            old = worker_class.return_value
+            window.discovery_workers.add(old)
+            window.full_reload_current_channel()
+            old.cancel.assert_called()
+            worker_class.assert_called_once_with(window.discovery_generation, channel, 'directory',
+                                                 window.discovery_cache, window, force_refresh=True)
+            window.discovery_workers.clear()
+
+    def test_full_reload_during_deferred_video_reset_clears_session(self):
+        channel = Channel(1, 'Folder', 'directory', '/dir')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_pending'):
+            window = self.window()
+            window.discovering = True
+            window.on_discovery_result(window.discovery_generation, (Media('/a', 'a', 100),), None)
+            window.video_resetting = True
+            window.style_reset_selection = (1, False)
+            window.full_reload_current_channel()
+            self.assertNotIn(channel, window.sessions)
+            self.assertEqual(window.style_reset_selection, (1, True))
+
+    def test_full_reload_reloads_live_file_instead_of_reusing_player(self):
+        channel = Channel(1, 'Live', 'file', '/live')
+        self.store.save(Settings(False, 1, (channel,)))
+        window = self.window()
+        window.video.handoff.status = ('loaded', None)
+        window.tick()
+        current = window.video.current
+        window.full_reload_current_channel()
+        self.assertEqual(window.video.loads, ['/live', '/live'])
+        self.assertIsNone(window.video.current)
+        self.assertIn(current, window.video.handoff.retired)
+
+    def test_full_reload_starts_fresh_youtube_worker(self):
+        channel = Channel(1, 'YouTube', 'playlist', 'https://youtube.com/playlist?list=PL')
+        self.store.save(Settings(False, 1, (channel,)))
+        with patch('main.Window.start_youtube_worker') as start:
+            window = self.window()
+            start.reset_mock()
+            window.full_reload_current_channel()
+            start.assert_called_once_with(channel)
+
     def test_clean_restart_restores_folder_session(self):
         channel = Channel(1, 'Folder', 'directory', self.temp.name, shuffle=True)
         self.store.save(Settings(False, 1, (channel,)))

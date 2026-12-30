@@ -50,6 +50,43 @@ class YouTubeSessionWorkerTests(unittest.TestCase):
             worker.run()
         return starts, batches, failures
 
+    def test_start_timeout_has_one_worker_event_per_attempt(self):
+        from virtual_tv.discovery import Discovery
+        service = Discovery(timeout=0.01)
+
+        async def blocked(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        service._run = blocked
+        worker = YouTubeSessionWorker(9, self.channel)
+        with patch('app.youtube_session_worker.Discovery', return_value=service):
+            worker.run()
+        events = [(stage, outcome) for stage, outcome, _ in worker.take_diagnostics()]
+        self.assertEqual(events.count(('startup', 'timeout')), 3)
+        self.assertEqual(events.count(('first_page', 'timeout')), 3)
+        self.assertNotIn(('first_page', 'cancelled'), events)
+
+    def test_start_retry_stages_are_fixed_and_bounded(self):
+        from virtual_tv.discovery import ExtractorFailure
+        worker = YouTubeSessionWorker(9, self.channel)
+        attempts = 0
+
+        async def start(source, rng):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ExtractorFailure('https://secret/title')
+            return self.service.start
+
+        self.service.youtube_random_start = start
+        with patch('app.youtube_session_worker.Discovery', return_value=self.service):
+            worker.run()
+        events = worker.take_diagnostics()
+        self.assertEqual([(stage, outcome) for stage, outcome, _ in events],
+                         [('startup', 'extractor_failure'), ('startup', 'success')])
+        self.assertNotIn('secret', str(events))
+        self.assertEqual(worker.take_diagnostics(), ())
+
     def test_start_then_ordered_rolling_coverage_and_resume(self):
         starts, batches, failures = self.run_worker()
         self.assertFalse(failures)

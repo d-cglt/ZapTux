@@ -73,6 +73,20 @@ class ChannelTests(unittest.TestCase):
             for field, value in options.items():
                 self.assertEqual(serialized[field], value)
 
+    def test_legacy_full_reload_channels_is_ignored_and_not_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            store = ConfigStore(path)
+            for value in (True, False, 'obsolete'):
+                with self.subTest(value=value):
+                    data = {'fullscreen': False, 'last_channel': None, 'channels': [],
+                            'full_reload_channels': value}
+                    path.write_text(json.dumps(data))
+                    settings = store.load()
+                    self.assertFalse(hasattr(settings, 'full_reload_channels'))
+                    store.save(settings)
+                    self.assertNotIn('full_reload_channels', json.loads(path.read_text()))
+
     def test_fresh_and_legacy_defaults_and_explicit_saved_values(self):
         fresh_defaults = {'borderless_windowed': True, 'import_shuffle': True,
                           'auto_remove_after': 3, 'offline_check_interval_days': 3}
@@ -146,7 +160,7 @@ class ChannelTests(unittest.TestCase):
 
     def test_render_mode_migration_and_round_trip(self):
         legacy = {'fullscreen': True, 'last_channel': None, 'channels': []}
-        self.assertEqual(Settings().render_mode, 'auto')
+        self.assertEqual(Settings().render_mode, 'hardware')
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
             store = ConfigStore(path)

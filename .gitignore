@@ -21,3 +21,5 @@ venv/
 # Local agent instructions and conversation handoff
 /AGENTS.md
 /CHECKPOINT.md
+
+.gitignore
