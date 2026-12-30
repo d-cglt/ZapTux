@@ -55,6 +55,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 ## Finished
 
+- [x] Publish 0.0.4 as the latest regular release with the versioned AppImage.
 - [x] User manually confirmed video and audio, the windowed volume slider, F5 and normal close on the 0.0.4 candidate.
 - [x] Fix volume-slider drags moving the window in source; Qt offscreen regression passed and the user confirmed the source launcher.
 
