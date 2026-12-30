@@ -21,7 +21,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 ## Normal
 
-- [ ] Build and smoke-test a local 0.0.4 candidate; third-party source and notice review remains open.
+- [ ] Complete desktop smoke-testing of the local 0.0.4 candidate; isolated offscreen launch and local software player load succeeded, but visible playback, clean shutdown and hardware remain unverified. Third-party source and notice review remains open.
 - [ ] Fix banner and drag-area offsets when the AppImage window moves partly off-screen.
 - [ ] Check software rendering on Ubuntu and collect beta feedback.
 - [ ] Investigate software video freezing in windowed mode while audio continues and Software (low) channel-load failure; reported Hardware playback works.
