@@ -1,10 +1,10 @@
 """Focused tests for the opt-in native HUD overlay."""
 
 
-from dataclasses import replace
-from itertools import product
 import os
 import unittest
+from dataclasses import replace
+from itertools import product
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
@@ -83,6 +83,7 @@ class OverlayPointerTests(app_test_support.AppTestCase):
                     window.apply_live_options()
                 overlay = window.native_overlay
                 self.assertIsNotNone(overlay)
+                assert overlay is not None
                 overlay.follow_host()
                 overlay.show()
                 self.app.processEvents()
@@ -145,6 +146,7 @@ class OverlayPointerTests(app_test_support.AppTestCase):
             window = self.window()
             window.show_initial()
             overlay = window.native_overlay
+            assert overlay is not None
             overlay.show()
             window.hud.update_hud(channel, 'loaded')
             window.hud.show()
@@ -176,6 +178,7 @@ class OverlayPointerTests(app_test_support.AppTestCase):
                     window.apply_live_options()
                 overlay = window.native_overlay
                 self.assertIsNotNone(overlay)
+                assert overlay is not None
                 overlay.follow_host()
                 # Offscreen may activate the tool instead of its owner.
                 overlay.show()
@@ -185,7 +188,8 @@ class OverlayPointerTests(app_test_support.AppTestCase):
                 window.hud.hide()
                 window.hud._mouse_anchor = None
 
-                def send(kind, global_pos, button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.NoButton):
+                def send(kind, global_pos, button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.NoButton,
+                         overlay=overlay):
                     local = overlay.mapFromGlobal(global_pos)
                     event = QMouseEvent(kind, QPointF(local), QPointF(global_pos), button, buttons,
                                         Qt.KeyboardModifier.NoModifier)
@@ -227,7 +231,9 @@ class OverlayPointerTests(app_test_support.AppTestCase):
 class OverlayVisibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        app = QApplication.instance() or QApplication([])
+        assert isinstance(app, QApplication)
+        cls.app = app
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
@@ -239,16 +245,18 @@ class OverlayVisibilityTests(unittest.TestCase):
         self.overlay = NativeOverlay(self.host)
         # The offscreen plugin activates tool windows despite WA_ShowWithoutActivating.
         # Mock only mapping; keep real Qt activation, modality and geometry events.
-        self.overlay.show = Mock()
-        self.overlay.hide = Mock()
+        self.show_mock = Mock()
+        self.hide_mock = Mock()
+        self.overlay.show = self.show_mock
+        self.overlay.hide = self.hide_mock
         self.window.show()
         self.window.activateWindow()
         self.app.processEvents()
         self.overlay.follow_host()
         self.assertTrue(self.window.isActiveWindow())
-        self.overlay.show.assert_called()
-        self.overlay.show.reset_mock()
-        self.overlay.hide.reset_mock()
+        self.show_mock.assert_called()
+        self.show_mock.reset_mock()
+        self.hide_mock.reset_mock()
 
     def tearDown(self):
         self.overlay.shutdown()
@@ -259,15 +267,15 @@ class OverlayVisibilityTests(unittest.TestCase):
         dialog = QDialog(self.window)
         dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
         dialog.show()
-        self.overlay.hide.assert_called()
+        self.hide_mock.assert_called()
         self.app.processEvents()
-        self.overlay.show.reset_mock()
+        self.show_mock.reset_mock()
         self.overlay.follow_host()
-        self.overlay.show.assert_not_called()
+        self.show_mock.assert_not_called()
         dialog.close()
         self.window.activateWindow()
         QTest.qWait(20)
-        self.overlay.show.assert_called()
+        self.show_mock.assert_called()
 
     def test_nested_modals_do_not_restore_overlay_until_all_are_closed(self):
         first = QDialog(self.window)
@@ -277,21 +285,21 @@ class OverlayVisibilityTests(unittest.TestCase):
         second.setWindowModality(Qt.WindowModality.ApplicationModal)
         second.show()
         self.app.processEvents()
-        self.overlay.show.reset_mock()
+        self.show_mock.reset_mock()
         second.close()
         QTest.qWait(20)
         self.overlay.follow_host()
-        self.overlay.show.assert_not_called()
+        self.show_mock.assert_not_called()
         first.close()
         self.window.activateWindow()
         QTest.qWait(20)
-        self.overlay.show.assert_called()
+        self.show_mock.assert_called()
 
     def test_inactive_application_does_not_show_even_if_host_reports_active(self):
         with patch.object(QApplication, 'applicationState', return_value=Qt.ApplicationState.ApplicationInactive):
             self.overlay.follow_host()
-        self.overlay.hide.assert_called()
-        self.overlay.show.assert_not_called()
+        self.hide_mock.assert_called()
+        self.show_mock.assert_not_called()
 
     def test_visibility_state_matrix(self):
         flags = self.window.windowFlags()
@@ -308,12 +316,12 @@ class OverlayVisibilityTests(unittest.TestCase):
                         Qt.ApplicationState.ApplicationActive if app_active else
                         Qt.ApplicationState.ApplicationInactive)), \
                     patch.object(QApplication, 'activeModalWidget', return_value=object() if modal else None):
-                self.overlay.show.reset_mock()
-                self.overlay.hide.reset_mock()
+                self.show_mock.reset_mock()
+                self.hide_mock.reset_mock()
                 self.overlay.follow_host()
                 expected = visible and not minimized and not modal and (topmost or (app_active and host_active))
-                self.assertEqual(self.overlay.show.called, expected)
-                self.assertEqual(self.overlay.hide.called, not expected)
+                self.assertEqual(self.show_mock.called, expected)
+                self.assertEqual(self.hide_mock.called, not expected)
 
     def test_deactivation_events_hide_immediately_only_when_not_topmost(self):
         flags = self.window.windowFlags()
@@ -324,9 +332,9 @@ class OverlayVisibilityTests(unittest.TestCase):
                     patch.object(self.window, 'windowFlags', return_value=(
                         flags | Qt.WindowType.WindowStaysOnTopHint if topmost else
                         flags & ~Qt.WindowType.WindowStaysOnTopHint)):
-                self.overlay.hide.reset_mock()
+                self.hide_mock.reset_mock()
                 self.overlay.eventFilter(watched, QEvent(kind))
-                self.assertEqual(self.overlay.hide.called, not topmost)
+                self.assertEqual(self.hide_mock.called, not topmost)
 
     def test_topmost_host_still_hides_immediately_for_modal_hide_and_minimize(self):
         flags = self.window.windowFlags() | Qt.WindowType.WindowStaysOnTopHint
@@ -338,9 +346,9 @@ class OverlayVisibilityTests(unittest.TestCase):
                                   (self.window, QEvent.Type.WindowStateChange)):
                 with self.subTest(watched=watched, kind=kind), \
                         patch.object(self.window, 'isMinimized', return_value=True):
-                    self.overlay.hide.reset_mock()
+                    self.hide_mock.reset_mock()
                     self.overlay.eventFilter(watched, QEvent(kind))
-                    self.overlay.hide.assert_called_once()
+                    self.hide_mock.assert_called_once()
 
     def test_topmost_with_real_activation_modal_and_minimize_events(self):
         self.window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -355,28 +363,28 @@ class OverlayVisibilityTests(unittest.TestCase):
             other.activateWindow()
             self.app.processEvents()
             self.assertFalse(self.window.isActiveWindow())
-            self.overlay.hide.reset_mock()
-            self.overlay.show.reset_mock()
+            self.hide_mock.reset_mock()
+            self.show_mock.reset_mock()
             self.overlay.follow_host()
-            self.overlay.show.assert_called_once()
-            self.overlay.hide.assert_not_called()
+            self.show_mock.assert_called_once()
+            self.hide_mock.assert_not_called()
             dialog.show()
-            self.overlay.hide.assert_called()
+            self.hide_mock.assert_called()
             dialog.close()
             self.app.processEvents()
-            self.overlay.hide.reset_mock()
+            self.hide_mock.reset_mock()
             self.window.showMinimized()
-            self.overlay.hide.assert_called()
+            self.hide_mock.assert_called()
         finally:
             dialog.close()
             other.close()
 
     def test_shutdown_disables_queued_follow(self):
         self.overlay.shutdown()
-        self.overlay.show.reset_mock()
+        self.show_mock.reset_mock()
         self.app.processEvents()
         self.overlay.follow_host()
-        self.overlay.show.assert_not_called()
+        self.show_mock.assert_not_called()
 
     def test_another_window_hides_overlay_and_host_reactivation_restores_it(self):
         other = QWidget()
@@ -384,13 +392,13 @@ class OverlayVisibilityTests(unittest.TestCase):
             other.show()
             other.activateWindow()
             self.app.processEvents()
-            self.overlay.hide.assert_called()
-            self.overlay.show.reset_mock()
+            self.hide_mock.assert_called()
+            self.show_mock.reset_mock()
             self.overlay.follow_host()
-            self.overlay.show.assert_not_called()
+            self.show_mock.assert_not_called()
             self.window.activateWindow()
             QTest.qWait(20)
-            self.overlay.show.assert_called()
+            self.show_mock.assert_called()
         finally:
             other.close()
 
@@ -402,13 +410,13 @@ class OverlayVisibilityTests(unittest.TestCase):
         self.overlay.follow_host()
         self.assertEqual(self.overlay.pos(), self.host.mapToGlobal(QPoint(0, 0)))
         self.assertEqual(self.overlay.size(), self.host.size())
-        self.overlay.hide.reset_mock()
-        self.overlay.show.reset_mock()
+        self.hide_mock.reset_mock()
+        self.show_mock.reset_mock()
         self.window.hide()
-        self.overlay.hide.assert_called()
+        self.hide_mock.assert_called()
         self.app.processEvents()
         self.overlay.follow_host()
-        self.overlay.show.assert_not_called()
+        self.show_mock.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get('DISPLAY') and os.environ.get('QT_QPA_PLATFORM') == 'xcb',
@@ -421,6 +429,7 @@ class XcbOverlayTests(app_test_support.AppTestCase):
             window = self.window()
         overlay = window.native_overlay
         self.assertIsNotNone(overlay)
+        assert overlay is not None
         self.assertTrue(overlay.windowFlags() & Qt.WindowType.X11BypassWindowManagerHint)
         self.assertIs(window.hud.parentWidget(), overlay)
         self.assertIs(window.diagnostics_label.parentWidget(), overlay)

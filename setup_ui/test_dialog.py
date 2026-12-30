@@ -65,7 +65,10 @@ class FullReloadDialogTests(DialogTestCase):
                 self.assertFalse(hasattr(dialog, 'full_reload_channels'))
                 self.assertIsNone(dialog.result_settings())
                 dialog.accept()
-                self.assertNotIn('full_reload_channels', dialog.result_settings())
+                result = dialog.result_settings()
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertNotIn('full_reload_channels', result)
                 self.assertIs(settings['full_reload_channels'], value)
 
     def test_channel_log_updates_while_open(self):

@@ -117,8 +117,10 @@ class IncrementalAppTests(app_test_support.AppTestCase):
         self.clock.monotonic.return_value = 110
         with patch.object(session, 'position', return_value=None):
             window.select(2)
-        self.assertIsNotNone(window.channel_load_attempt)
-        self.assertEqual(window.channel_load_attempt[0], 2)
+        attempt = window.channel_load_attempt
+        self.assertIsNotNone(attempt)
+        assert attempt is not None
+        self.assertEqual(attempt[0], 2)
         refill = ControlledWorker.instances[-1]
         self.clock.monotonic.return_value = 112
         refill.batch.emit(refill.generation, (self.second,), self.next_cursor)

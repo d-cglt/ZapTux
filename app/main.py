@@ -76,7 +76,8 @@ from app.video_area import VideoArea
 from app.window_shape import RoundedWindowEffect, native_video_region
 from app.youtube_session_worker import YouTubeSessionCursor, YouTubeSessionWorker
 from channels import ConfigError, ConfigStore, Settings
-from mpv_handoff.network_diagnostics import diagnose as diagnose_network, diagnose_connectivity, Status
+from mpv_handoff.network_diagnostics import Status, diagnose_connectivity
+from mpv_handoff.network_diagnostics import diagnose as diagnose_network
 from mpv_handoff.video import VideoWidget
 from setup_ui import SetupDialog
 from virtual_tv.discovery import youtube_channel_url
@@ -404,9 +405,11 @@ class Window(QMainWindow):
                             self.native_overlay):
                 if surface is not None:
                     surface.unsetCursor()
-        elif event.type() == QEvent.Type.Leave:
+        mouse_surface = watched in (self, self.video_area, self.video_area.surface, self.status, self.video,
+                                    self.native_overlay)
+        if event.type() == QEvent.Type.Leave and mouse_surface and isinstance(watched, QWidget):
             watched.unsetCursor()
-        if isinstance(event, QMouseEvent):
+        if mouse_surface and isinstance(watched, QWidget) and isinstance(event, QMouseEvent):
             kind = event.type()
             global_pos = event.globalPosition().toPoint()
             point = self.hud.mapFromGlobal(global_pos)

@@ -69,18 +69,21 @@ class ChannelInputTests(app_test_support.AppTestCase):
                 original_load = window.video.load_file
                 with patch.object(window.video, 'stop', wraps=window.video.stop) as stop, \
                         patch.object(window.video, 'load_file') as load:
-                    def check_load(*args, **kwargs):
+                    def check_load(*args, _window=window, _original_load=original_load, **kwargs):
                         stop.assert_called_once_with()
-                        self.assertIsNone(window.video.current)
-                        self.assertIsNone(window.live_channel)
-                        return original_load(*args, **kwargs)
+                        self.assertIsNone(_window.video.current)
+                        self.assertIsNone(_window.live_channel)
+                        return _original_load(*args, **kwargs)
 
                     load.side_effect = check_load
                     self.key(window, Qt.Key.Key_F5)
                     self.assertIn(old, window.video.handoff.retired)
                     self.assertEqual(window.video.status[0], 'loading')
-                    self.assertEqual(window.channel_load_attempt[1], 'reload')
-                    self.assertIsNone(window.channel_load_attempt[3])
+                    attempt = window.channel_load_attempt
+                    self.assertIsNotNone(attempt)
+                    assert attempt is not None
+                    self.assertEqual(attempt[1], 'reload')
+                    self.assertIsNone(attempt[3])
                     window.tick()
                     self.assertIsNotNone(window.channel_load_attempt)
                     window.video.handoff.status = ('loaded', None)
@@ -97,6 +100,8 @@ class ChannelInputTests(app_test_support.AppTestCase):
             window.discovering = True
             window.on_discovery_result(window.discovery_generation, (Media('/a', 'a', 10),), None)
             paused = window.timeline
+            self.assertIsNotNone(paused)
+            assert paused is not None
             paused.depart()
             window.timeline = window.virtual_channel = window.timeline_position = None
             self.key(window, Qt.Key.Key_F5)

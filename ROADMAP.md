@@ -21,7 +21,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 ## Normal
 
-- [ ] Complete desktop smoke-testing of the local 0.0.4 candidate; isolated offscreen launch and local software player load succeeded, but visible playback, clean shutdown and hardware remain unverified. Third-party source and notice review remains open.
+- [ ] Rebuild and desktop smoke-test the 0.0.4 candidate after the volume-slider fix; visible playback, clean shutdown, hardware and AppImage pointer behavior remain unverified. Third-party source and notice review remains open.
 - [ ] Fix banner and drag-area offsets when the AppImage window moves partly off-screen.
 - [ ] Check software rendering on Ubuntu and collect beta feedback.
 - [ ] Investigate software video freezing in windowed mode while audio continues and Software (low) channel-load failure; reported Hardware playback works.
@@ -53,6 +53,8 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 - [ ] Add configurable YouTube filters for duration, view count and publication date, such as videos under five minutes with at least 100,000 views posted in the last month.
 
 ## Finished
+
+- [x] Fix volume-slider drags moving the window in source; Qt offscreen regression passed and the user confirmed the source launcher.
 
 - [x] Run offscreen app, mpv handoff, AppImage builder and native prototype test suites; desktop-dependent prototype tests were skipped.
 - [x] Add native video, software rendering modes and Auto fallback.

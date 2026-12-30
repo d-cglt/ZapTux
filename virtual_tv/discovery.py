@@ -281,7 +281,7 @@ class Discovery:
             data = await self._run(self.yt_dlp, '--ignore-config', '--no-warnings',
                                    '--no-ignore-errors', '--flat-playlist', '--dump-single-json',
                                    '--playlist-items', '1', '--', url)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             raise DiscoveryError('YouTube channel metadata request timed out') from exc
         channel_id = data.get('channel_id') if isinstance(data, dict) else None
         if not isinstance(channel_id, str) or re.fullmatch(r'UC[A-Za-z0-9_-]{22}', channel_id) is None:
@@ -348,7 +348,7 @@ class Discovery:
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             raise DiscoveryError('YouTube items request timed out') from exc
 
     async def youtube_snapshot(self, source, max_items=10000):
@@ -395,7 +395,7 @@ class Discovery:
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             raise DiscoveryError('YouTube snapshot request timed out') from exc
 
     async def youtube_random_start(self, source, rng):
@@ -421,7 +421,7 @@ class Discovery:
             except asyncio.CancelledError:
                 outcome = 'cancelled'
                 raise
-            except (TimeoutError, asyncio.TimeoutError):
+            except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - distinct on Python 3.10
                 outcome = 'timeout'
                 raise
             except Exception:
@@ -460,7 +460,7 @@ class Discovery:
 
         try:
             return await asyncio.wait_for(lookup(), self.timeout)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             report_deferred('timeout')
             log.info('youtube random-start outcome=timeout')
             raise DiscoveryError('YouTube start request timed out') from exc
@@ -608,7 +608,7 @@ class Discovery:
             return tuple(item for item in result if item is not None)
         except (KeyError, TypeError, ValueError) as exc:
             raise DiscoveryError('Invalid YouTube playlist metadata') from exc
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             raise DiscoveryError('YouTube metadata request timed out') from exc
 
     async def _directory(self, source):
@@ -627,7 +627,7 @@ class Discovery:
                     raise DiscoveryError('Invalid local media metadata')
                 result.append(Media(str(path), path.name, _duration(metadata.get('duration'))))
             return tuple(result)
-        except (TimeoutError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - distinct on Python 3.10
             raise DiscoveryError('Local metadata request timed out') from exc
         except (OSError, RuntimeError) as exc:
             raise DiscoveryError('Cannot scan directory') from exc

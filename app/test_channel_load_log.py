@@ -2,12 +2,12 @@
 
 from unittest.mock import patch
 
-from PySide6.QtCore import QTimer
-from setup_ui.dialog import SetupDialog
 from main import CHANNEL_LOAD_LOG_LIMIT
+from PySide6.QtCore import QTimer
 
 from app import app_test_support
 from channels import Channel, Settings
+from setup_ui.dialog import SetupDialog
 
 
 class ChannelLoadLogTests(app_test_support.AppTestCase):

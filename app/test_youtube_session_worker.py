@@ -2,7 +2,10 @@ import asyncio
 import copy
 import threading
 import unittest
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import FrozenInstanceError
+from random import Random
+from typing import NoReturn
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -17,15 +20,24 @@ from virtual_tv.discovery import DiscoveryError, Media, PlaylistChanged, YouTube
 
 
 class FakeDiscovery:
+    youtube_random_start: Callable[[str, Random], Awaitable[YouTubeStart]]
+    youtube_items: Callable[[str, Iterable[int], int], Awaitable[tuple[tuple[int, Media | None], ...]]]
+    youtube_channel_playlist: Callable[[str], Awaitable[str]]
+    youtube_snapshot: Callable[[str], Awaitable[tuple[str | None, ...]]]
+
     def __init__(self, start, items, events):
-        self.start, self.items, self.events = start, items, events
+        self.start = start
+        self.items: dict[int, Media | None] = items
+        self.events = events
+        self.youtube_random_start = self._youtube_random_start
+        self.youtube_items = self._youtube_items
         self.requests = []
 
-    async def youtube_random_start(self, source, rng):
+    async def _youtube_random_start(self, source, rng):
         self.events.append('random')
         return self.start
 
-    async def youtube_items(self, source, indices, expected_count):
+    async def _youtube_items(self, source, indices, expected_count):
         self.events.append('fetch')
         self.requests.append(tuple(indices))
         return tuple((i, self.items[i]) for i in indices)
@@ -420,12 +432,13 @@ class YouTubeSessionWorkerTests(unittest.TestCase):
             worker = YouTubeSessionWorker(9, channel, cursor, 100 if cursor else None)
             entered = asyncio.Event()
             calls, events = [], []
-            async def block(*args):
+            async def block(*args) -> NoReturn:
                 calls.append(1)
                 if len(calls) == 1:
                     raise DiscoveryError('retry')
                 entered.set()
                 await asyncio.sleep(30)
+                raise AssertionError('worker was not cancelled')
             async def changed(*args):
                 raise PlaylistChanged()
             if phase == 'channel':

@@ -3,6 +3,7 @@
 ## 0.0.4 (unreleased candidate)
 
 - Default new configurations to Hardware rendering and add a Diagnostics tab with channel-load timing and an F5 fresh channel reload.
+- Keep volume-slider gestures from moving the window in windowed mode.
 - Start new YouTube sessions from a random usable video among the first 16 entries, then prepare the program in the background.
 - Check basic connectivity after terminal YouTube virtual-TV failures; the check is advisory and contacts a third-party endpoint.
 - Known limitations include unconfirmed YouTube playback failures, software-rendering issues and incomplete third-party source and notice review. Candidate-specific verification remains necessary.

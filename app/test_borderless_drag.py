@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
 from app import app_test_support
 from app.window_shape import rounded_window_region
@@ -41,6 +42,37 @@ class BorderlessDragTests(app_test_support.AppTestCase):
                    Qt.MouseButton.LeftButton)
         return self.mouse(watched, QEvent.Type.MouseMove, pos + QPoint(20, 20),
                           buttons=Qt.MouseButton.LeftButton)
+
+    def test_volume_slider_drag_does_not_move_window(self):
+        self.win.menu.popup(self.win.mapToGlobal(QPoint(100, 100)))
+        self.app.processEvents()
+        slider = self.win.volume_slider
+        slider.setValue(30)
+        option = QStyleOptionSlider()
+        slider.initStyleOption(option)
+        handle = slider.style().subControlRect(QStyle.ComplexControl.CC_Slider, option,
+                                               QStyle.SubControl.SC_SliderHandle, slider)
+        start = handle.center()
+        end = start + QPoint(50, 0)
+        original_pos = self.win.pos()
+        with patch('main.QApplication.platformName', return_value='xcb'), \
+                patch.object(self.win, 'toggle_fullscreen') as toggle:
+            QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=start)
+            global_pos = slider.mapToGlobal(end)
+            move = QMouseEvent(QEvent.Type.MouseMove, QPointF(end), QPointF(global_pos),
+                               Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                               Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(slider, move)
+            QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=end)
+            self.assertGreater(slider.value(), 30)
+            self.assertEqual(self.win.video.volume, slider.value())
+            self.assertEqual(self.win.pos(), original_pos)
+            self.assertIsNone(self.win.borderless_drag)
+            self.assertIsNone(self.win.borderless_custom_move)
+            self.handle.startSystemMove.assert_not_called()
+            self.handle.startSystemResize.assert_not_called()
+            QTest.mouseDClick(slider, Qt.MouseButton.LeftButton, pos=end)
+            toggle.assert_not_called()
 
     def test_edges_and_corners_from_each_surface(self):
         w, h = self.win.width(), self.win.height()

@@ -127,7 +127,7 @@ class MpvConfigurationTests(unittest.TestCase):
                 ['bash', '-c', 'set -euo pipefail\nmeson() { return 42; }\n'
                  + setup_line.replace('/out/mpv-configure.log', tmp + '/configure.log')
                  + '\necho unexpected-success'],
-                env=dict(os.environ, work=tmp), text=True, capture_output=True, timeout=10)
+                env=dict(os.environ, work=tmp), text=True, capture_output=True, check=False, timeout=10)
         self.assertEqual(result.returncode, 42)
         self.assertNotIn('unexpected-success', result.stdout)
 
