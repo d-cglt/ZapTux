@@ -17,7 +17,7 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 - [ ] Complete the essential third-party notice and source review.
 - [ ] Complete mpv corresponding-source and recipient-access review; complete inputs and delivery remain unresolved (see `packaging/SOURCE-REVIEW.md`).
-- [ ] Complete FFmpeg 0.0.4 recipient delivery and applicable notice review; the source snapshot unpacks with `dpkg-source`, but signature trust, complete corresponding source and dependency obligations remain unresolved (see `packaging/SOURCE-REVIEW.md`).
+- [ ] Complete FFmpeg 0.0.4 recipient delivery and applicable notice review; the linked source snapshot is publicly accessible, but signature trust, source completeness and dependency obligations remain unresolved (see `packaging/SOURCE-REVIEW.md`).
 - [ ] Verify recipient access to the relevant third-party source and notices.
 - [ ] Verify FFmpeg 0.0.4 source signatures and signing-key trust; the descriptor signing key is reported revoked and the upstream verification attempt encountered download failures (see `packaging/SOURCE-REVIEW.md`).
 
@@ -78,7 +78,8 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 - [x] Match seven released 0.0.4 FFmpeg library files to retained Ubuntu binary packages and check matching source-archive access and descriptor consistency; authentication and broader review remain open.
 - [x] Check how 0.0.4 recipients find the FFmpeg source and inspect selected bundled notices; record gaps.
 - [x] Match 0.0.4 ffprobe and libpostproc to retained Ubuntu packages, record GPL-enabled configuration and prepare local FFmpeg notices.
-- [x] Unpack the local FFmpeg source snapshot and apply its Ubuntu patches with `dpkg-source` in an offline disposable container; signature verification remains open.
+- [x] Unpack the FFmpeg source snapshot and apply its Ubuntu patches with `dpkg-source` in an offline disposable container; signature verification remains open.
+- [x] Publish the 0.0.4 FFmpeg source snapshot in the repository, link it from the release, and check anonymous downloads; completeness review remains open.
 - [x] Add the verified FFmpeg package and source-page reference to the 0.0.4 release description; complete source delivery and notices remain open.
 - [x] Add privacy-safe YouTube random-start request timing and outcome diagnostics to source; focused tests passed.
 - [x] Compare CH-16 whole-playlist random and first-page startup lookups in a bounded AppImage extractor test.
