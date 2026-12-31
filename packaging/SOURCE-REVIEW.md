@@ -48,6 +48,12 @@ A targeted inspection of the release-matching AppImage's filenames, mpv notices 
 
 Recipient-facing materials in this repository are `packaging/FFMPEG-0.0.4-NOTICE.txt`, the full retained Ubuntu package copyright file `packaging/FFMPEG-0.0.4-COPYRIGHT.txt`, and GPL version 2 text `packaging/FFMPEG-0.0.4-GPL-2.txt`. They are not included in the released AppImage. The notice includes the matching configuration and source-package reference; these materials alone do not provide complete corresponding source or establish compliance. Determine the applicable notices and a practical recipient-facing delivery mechanism; simply adding a link would not establish complete source delivery.
 
+### Source snapshot
+
+The repository snapshot at `packaging/ffmpeg-source/0.0.4/` retains the source descriptor, upstream archive and detached signature, and Ubuntu packaging archive. The payload sizes and SHA-256 values matched the descriptor, whose SHA-256 matched the Ubuntu listing; neither signature was authenticated. A safety-filtered temporary extraction and application of both patches in the Ubuntu series succeeded. The packaging contains `debian/rules`, `debian/control` and package `.install` manifests; its standard amd64 configuration is consistent with the recorded `ffprobe` configuration. External build dependencies, a package build and AppImage installation or replacement were not verified. The snapshot was also unpacked successfully with `dpkg-source -x` in a disposable Ubuntu 22.04 container without network access; both patches applied. The tool warned that it could not verify the descriptor signature because the public key was unavailable.
+
+This snapshot is a delivery candidate, not proof of complete corresponding source or recipient access. Whether repository-hosted source meets the applicable delivery terms and which related components and notices are required remain open.
+
 ### Signature verification attempt
 
 An isolated `gpgv` check of the Ubuntu descriptor with an empty keyring returned `NO_PUBKEY`, not a signature-validity result. The signature claims fingerprint `0ADCB2CFA6B3532E80641CD2906788EB31A737FF`; Ubuntu's public keyserver associates it with the upload sponsor and reports it revoked on 2026-12-14. An independently authenticated historical upload-key binding and the implications of the reported revocation remain unverified. A follow-up descriptor download timed out before the signature could be checked against the retrieved key.
