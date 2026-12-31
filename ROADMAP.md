@@ -17,7 +17,9 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 
 - [ ] Complete the essential third-party notice and source review.
 - [ ] Complete mpv corresponding-source and recipient-access review; complete inputs and delivery remain unresolved (see `packaging/SOURCE-REVIEW.md`).
+- [ ] Complete FFmpeg 0.0.4 recipient delivery and applicable notice review; repository notices are not in the AppImage, and complete corresponding source and dependency obligations remain unresolved (see `packaging/SOURCE-REVIEW.md`).
 - [ ] Verify recipient access to the relevant third-party source and notices.
+- [ ] Verify FFmpeg 0.0.4 source signatures and signing-key trust; the descriptor signing key is reported revoked and the upstream verification attempt encountered download failures (see `packaging/SOURCE-REVIEW.md`).
 
 ## Normal
 
@@ -72,7 +74,11 @@ Publish regular releases, mark them Latest, and upload only `zaptux-<version>-li
 - [x] Inventory released mpv's direct ELF dependencies and recorded build versions.
 - [x] Check public access to upstream mpv source and tagged build files; record recipient-facing gaps.
 - [x] Add mpv source and build links to the 0.0.3 release description.
-- [x] Identify a public FFmpeg source-package lead from retained Ubuntu records; artifact matching and source verification remain open.
+- [x] Identify a public FFmpeg source-package lead from retained Ubuntu records.
+- [x] Match seven released 0.0.4 FFmpeg library files to retained Ubuntu binary packages and check matching source-archive access and descriptor consistency; authentication and broader review remain open.
+- [x] Check how 0.0.4 recipients find the FFmpeg source and inspect selected bundled notices; record gaps.
+- [x] Match 0.0.4 ffprobe and libpostproc to retained Ubuntu packages, record GPL-enabled configuration and prepare local FFmpeg notices.
+- [x] Add the verified FFmpeg package and source-page reference to the 0.0.4 release description; complete source delivery and notices remain open.
 - [x] Add privacy-safe YouTube random-start request timing and outcome diagnostics to source; focused tests passed.
 - [x] Compare CH-16 whole-playlist random and first-page startup lookups in a bounded AppImage extractor test.
 - [x] Add first-16 random startup for new YouTube sessions in source; focused tests passed.
